@@ -168,17 +168,19 @@ func filterInstancesByPattern(instances [](*Instance), pattern string) [](*Insta
 	return filtered
 }
 
-// removeInstance will remove an instance from a list of instances
+// RemoveInstance returns the given list without the given instance. The input list is left
+// untouched: callers keep using it after the call (e.g. GetCandidateReplica).
 func RemoveInstance(instances [](*Instance), instanceKey *InstanceKey) [](*Instance) {
 	if instanceKey == nil {
 		return instances
 	}
-	for i := len(instances) - 1; i >= 0; i-- {
-		if instances[i].Key.Equals(instanceKey) {
-			instances = append(instances[:i], instances[i+1:]...)
+	filtered := make([](*Instance), 0, len(instances))
+	for _, instance := range instances {
+		if !instance.Key.Equals(instanceKey) {
+			filtered = append(filtered, instance)
 		}
 	}
-	return instances
+	return filtered
 }
 
 // removeBinlogServerInstances will remove all binlog servers from given list
