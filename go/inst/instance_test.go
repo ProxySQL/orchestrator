@@ -206,6 +206,15 @@ func TestRemoveInstance(t *testing.T) {
 	}
 }
 
+func TestRemoveInstanceDoesNotModifyInput(t *testing.T) {
+	instances := [](*Instance){&instance1, &instance2}
+	remaining := RemoveInstance(instances, &key1)
+	test.S(t).ExpectEquals(len(remaining), 1)
+	test.S(t).ExpectTrue(remaining[0] == &instance2)
+	test.S(t).ExpectTrue(instances[0] == &instance1)
+	test.S(t).ExpectTrue(instances[1] == &instance2)
+}
+
 func TestHumanReadableDescription(t *testing.T) {
 	i57 := Instance{Version: "5.7.8-log"}
 	{
