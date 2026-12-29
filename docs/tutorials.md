@@ -11,7 +11,7 @@ This tutorial walks you through setting up orchestrator to manage an existing My
 ### What you will need
 
 - A running MySQL master with one or more replicas (MySQL 5.7+ or 8.0+)
-- Go 1.25+ installed
+- Go 1.26.12+ installed
 - Network access from the orchestrator host to all MySQL instances on port 3306
 
 ### Step 1: Build orchestrator
@@ -507,7 +507,7 @@ This tutorial walks you through configuring orchestrator to manage a PostgreSQL 
 ### What you will need
 
 - **PostgreSQL 12+** primary with one or more streaming replication standbys already configured
-- Go 1.25+ installed (for building from source)
+- Go 1.26.12+ installed (for building from source)
 - Network access from the orchestrator host to all PostgreSQL instances on port 5432
 
 ### Step 1: Build orchestrator

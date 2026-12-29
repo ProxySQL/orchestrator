@@ -6,7 +6,7 @@ This guide gets you from zero to a running orchestrator instance in under 5 minu
 
 ## Prerequisites
 
-- **Go 1.25+** (for building from source)
+- **Go 1.26.12+** (for building from source)
 - **gcc** (required by the SQLite driver via cgo)
 - **MySQL 5.6+ or 8.0+** replication topology to manage (optional for initial setup)
 - No external database required -- orchestrator can use a built-in SQLite backend
