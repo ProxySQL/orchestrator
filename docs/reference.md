@@ -338,6 +338,7 @@ All process hook fields accept a list of shell commands. Placeholders available:
 | `FailMasterPromotionOnLagMinutes` | uint | `0` | Fail master promotion if candidate replica is lagging >= this many minutes. Requires `ReplicationLagQuery`. |
 | `FailMasterPromotionIfSQLThreadNotUpToDate` | bool | `false` | Abort promotion if candidate has not consumed all relay logs. Cannot be true with `DelayMasterPromotionIfSQLThreadNotUpToDate`. |
 | `DelayMasterPromotionIfSQLThreadNotUpToDate` | bool | `false` | Delay promotion until SQL thread catches up. Cannot be true with `FailMasterPromotionIfSQLThreadNotUpToDate`. |
+| `FailMasterPromotionIfTransactionsMissing` | bool | `true` | Do not replace a dead master with a replica that lacks a transaction which another reachable replica received. Oracle GTID only. |
 | `PostponeSlaveRecoveryOnLagMinutes` | uint | `0` | Synonym for `PostponeReplicaRecoveryOnLagMinutes` |
 | `PostponeReplicaRecoveryOnLagMinutes` | uint | `0` | On crash recovery, lagging replicas are resurrected late, after master/IM election. 0 disables. |
 

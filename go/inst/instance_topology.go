@@ -2281,8 +2281,79 @@ func ensureReplicaRelayDrained(replica *Instance, timeout time.Duration) (*Insta
 	return drained, nil
 }
 
+// chooseDrainedCandidateReplica is chooseCandidateReplica for replicas that are about to be re-pointed. It skips a replica
+// that cannot apply the rest of its relay log. With a non-nil received set, it also skips one that did not execute all of
+// that set, and if every replica is skipped, it returns none: moving the others would delete the last copy.
+func chooseDrainedCandidateReplica(
+	replicas [](*Instance),
+	drain func(*Instance) (*Instance, error),
+	received gtidRanges,
+) (candidateReplica *Instance, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas [](*Instance), err error) {
+	skipped := []string{}
+	incompleteReplicas := [](*Instance){}
+	remaining := replicas
+	for len(remaining) > 0 {
+		var chooseErr error
+		candidateReplica, aheadReplicas, _, _, _, chooseErr = chooseCandidateReplica(remaining)
+		if candidateReplica == nil {
+			if received == nil || len(skipped) == 0 {
+				return nil, aheadReplicas, nil, nil, nil, chooseErr
+			}
+			break
+		}
+		if chooseErr != nil && received == nil {
+			return candidateReplica, aheadReplicas, nil, nil, nil, chooseErr
+		}
+		remaining = RemoveInstance(remaining, &candidateReplica.Key)
+		// Skip candidates that cannot apply remaining relay logs (e.g. SQL error 1062).
+		drained, drainErr := drain(candidateReplica)
+		if drainErr != nil {
+			_ = log.Errorf("GetCandidateReplica: skipping %+v; cannot drain relay logs: %+v", candidateReplica.Key, drainErr)
+			skipped = append(skipped, fmt.Sprintf("%+v: cannot drain relay logs: %+v", candidateReplica.Key, drainErr))
+			continue
+		}
+		if received != nil {
+			if incompleteErr := received.checkExecuted(drained); incompleteErr != nil {
+				_ = log.Errorf("GetCandidateReplica: skipping %+v; %+v", drained.Key, incompleteErr)
+				skipped = append(skipped, fmt.Sprintf("%+v: %+v", drained.Key, incompleteErr))
+				incompleteReplicas = append(incompleteReplicas, drained)
+				continue
+			}
+		}
+		if chooseErr != nil {
+			return drained, append(remaining, incompleteReplicas...), nil, nil, nil, chooseErr
+		}
+		candidateReplica = drained
+		// Recompute sibling buckets against the drained candidate coordinates. A replica that was skipped for lacking
+		// transactions can fetch them from this candidate.
+		aheadReplicas = nil
+		for _, replica := range append(remaining, incompleteReplicas...) {
+			if canReplicate, canErr := replica.CanReplicateFromEx(candidateReplica, "GetCandidateReplica()"); !canReplicate {
+				cannotReplicateReplicas = append(cannotReplicateReplicas, replica)
+				if canErr != nil {
+					_ = log.Errorf("GetCandidateReplica(): error checking CanReplicateFrom(). replica: %v; error: %v", replica.Key, canErr)
+				}
+			} else if replica.ExecBinlogCoordinates.SmallerThan(&candidateReplica.ExecBinlogCoordinates) {
+				laterReplicas = append(laterReplicas, replica)
+			} else if replica.ExecBinlogCoordinates.Equals(&candidateReplica.ExecBinlogCoordinates) {
+				equalReplicas = append(equalReplicas, replica)
+			} else {
+				aheadReplicas = append(aheadReplicas, replica)
+			}
+		}
+		return candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, nil
+	}
+	return nil, nil, nil, nil, nil, fmt.Errorf("GetCandidateReplica: no drainable candidate replica found; skipped: [%s]", strings.Join(skipped, "; "))
+}
+
 // GetCandidateReplica chooses the best replica to promote given a (possibly dead) master
 func GetCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool) (*Instance, [](*Instance), [](*Instance), [](*Instance), [](*Instance), error) {
+	return getCandidateReplica(masterKey, forRematchPurposes, false)
+}
+
+// getCandidateReplica is GetCandidateReplica. With requireAllReceived, it only returns a replica that executed every
+// transaction of the master that any of the replicas received.
+func getCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool, requireAllReceived bool) (*Instance, [](*Instance), [](*Instance), [](*Instance), [](*Instance), error) {
 	var candidateReplica *Instance
 	aheadReplicas := [](*Instance){}
 	equalReplicas := [](*Instance){}
@@ -2290,7 +2361,8 @@ func GetCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool) (*Inst
 	cannotReplicateReplicas := [](*Instance){}
 
 	dataCenterHint := ""
-	if master, _, _ := ReadInstance(masterKey); master != nil {
+	master, _, _ := ReadInstance(masterKey)
+	if master != nil {
 		dataCenterHint = master.DataCenter
 	}
 	replicas, err := getReplicasForSorting(masterKey, false)
@@ -2311,49 +2383,27 @@ func GetCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool) (*Inst
 		// Allow enough time to apply residual relay-log events after SQL was stopped.
 		drainTimeout = 30 * time.Second
 	}
-	remaining := replicas
-	for len(remaining) > 0 {
-		candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err = chooseCandidateReplica(remaining)
-		if err != nil || candidateReplica == nil {
-			return candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err
-		}
-		if !forRematchPurposes {
-			break
-		}
-		// Skip candidates that cannot apply remaining relay logs (e.g. SQL error 1062).
-		drained, drainErr := ensureReplicaRelayDrained(candidateReplica, drainTimeout)
-		if drainErr != nil {
-			_ = log.Errorf("GetCandidateReplica: skipping %+v; cannot drain relay logs: %+v", candidateReplica.Key, drainErr)
-			remaining = RemoveInstance(remaining, &candidateReplica.Key)
-			candidateReplica = nil
-			continue
-		}
-		candidateReplica = drained
-		// Recompute sibling buckets against the drained candidate coordinates.
-		remaining = RemoveInstance(remaining, &candidateReplica.Key)
-		aheadReplicas = [](*Instance){}
-		equalReplicas = [](*Instance){}
-		laterReplicas = [](*Instance){}
-		cannotReplicateReplicas = [](*Instance){}
-		for _, replica := range remaining {
-			replica := replica
-			if canReplicate, canErr := replica.CanReplicateFromEx(candidateReplica, "GetCandidateReplica()"); !canReplicate {
-				cannotReplicateReplicas = append(cannotReplicateReplicas, replica)
-				if canErr != nil {
-					_ = log.Errorf("GetCandidateReplica(): error checking CanReplicateFrom(). replica: %v; error: %v", replica.Key, canErr)
-				}
-			} else if replica.ExecBinlogCoordinates.SmallerThan(&candidateReplica.ExecBinlogCoordinates) {
-				laterReplicas = append(laterReplicas, replica)
-			} else if replica.ExecBinlogCoordinates.Equals(&candidateReplica.ExecBinlogCoordinates) {
-				equalReplicas = append(equalReplicas, replica)
-			} else {
-				aheadReplicas = append(aheadReplicas, replica)
+	if !forRematchPurposes {
+		candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err = chooseCandidateReplica(replicas)
+	} else {
+		var received gtidRanges
+		if requireAllReceived {
+			masterUUID := masterUUIDOf(master, replicas)
+			if masterUUID == "" {
+				_ = log.Warningf("GetCandidateReplica: server UUID of %+v is unknown; cannot tell which of its transactions the replicas received", *masterKey)
+			}
+			if received, err = receivedFromMaster(replicas, masterUUID); err != nil {
+				return nil, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, fmt.Errorf("GetCandidateReplica: %+v", err)
+			}
+			if received.isEmpty() {
+				received = nil // such as with MariaDB: nothing to compare
 			}
 		}
-		break
+		drain := func(replica *Instance) (*Instance, error) { return ensureReplicaRelayDrained(replica, drainTimeout) }
+		candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err = chooseDrainedCandidateReplica(replicas, drain, received)
 	}
-	if forRematchPurposes && candidateReplica == nil {
-		return nil, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, fmt.Errorf("GetCandidateReplica: no drainable candidate replica found for %+v", *masterKey)
+	if err != nil || candidateReplica == nil {
+		return candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err
 	}
 	if candidateReplica != nil && len(replicas) > 0 {
 		mostUpToDateReplica := replicas[0]
@@ -2593,10 +2643,12 @@ func RegroupReplicasGTID(
 	candidateReplica *Instance,
 	err error,
 ) {
-	return RegroupReplicasGTIDWithValidation(masterKey, returnReplicaEvenOnFailureToRegroup, startReplicationOnCandidate, onCandidateReplicaChosen, postponedFunctionsContainer, postponeAllMatchOperations, nil)
+	return RegroupReplicasGTIDWithValidation(masterKey, returnReplicaEvenOnFailureToRegroup, startReplicationOnCandidate, onCandidateReplicaChosen, postponedFunctionsContainer, postponeAllMatchOperations, false, nil)
 }
 
 // RegroupReplicasGTIDWithValidation is RegroupReplicasGTID with an optional pre-repoint validation callback.
+// With requireAllReceived, it neither returns a replica nor re-points any, unless one executed every transaction of the
+// master that any of the replicas received.
 func RegroupReplicasGTIDWithValidation(
 	masterKey *InstanceKey,
 	returnReplicaEvenOnFailureToRegroup bool,
@@ -2604,6 +2656,7 @@ func RegroupReplicasGTIDWithValidation(
 	onCandidateReplicaChosen func(*Instance),
 	postponedFunctionsContainer *PostponedFunctionsContainer,
 	postponeAllMatchOperations func(*Instance, bool) bool,
+	requireAllReceived bool,
 	validateCandidate func(*Instance) error,
 ) (
 	lostReplicas [](*Instance),
@@ -2614,7 +2667,7 @@ func RegroupReplicasGTIDWithValidation(
 ) {
 	var emptyReplicas [](*Instance)
 	var unmovedReplicas [](*Instance)
-	candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err := GetCandidateReplica(masterKey, true)
+	candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err := getCandidateReplica(masterKey, true, requireAllReceived)
 	if err != nil {
 		if !returnReplicaEvenOnFailureToRegroup {
 			candidateReplica = nil
