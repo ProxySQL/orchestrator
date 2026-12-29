@@ -9,10 +9,16 @@ on:
       - master
   workflow_dispatch:
   schedule:
-    - cron:  '13 3 * * *'  # nightly, 03:13 UTC
+    - cron: '13 3 * * 1'  # Weekly vulnerability scan, Monday at 03:13 UTC
+
+# Keep the latest revision of each PR; independent push, schedule and manual runs can finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    if: github.event_name != 'schedule'
 
     runs-on: ubuntu-24.04  # needs the preinstalled MySQL; ubuntu-26.04 (ubuntu-latest) has none
 
