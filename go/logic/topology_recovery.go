@@ -675,8 +675,9 @@ func recoverDeadMaster(topologyRecovery *TopologyRecovery, candidateInstanceKey 
 		postponedFunction := func() error {
 			AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("RecoverDeadMaster: lost %+v replicas during recovery process; detaching them", len(lostReplicas)))
 			for _, replica := range lostReplicas {
-				replica := replica
-				_, _ = inst.DetachReplicaMasterHost(&replica.Key)
+				if _, err := inst.DetachLostReplicaMasterHost(&replica.Key); err != nil {
+					_ = AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("- lost replica %+v is not detached: %+v", replica.Key, err))
+				}
 			}
 			return nil
 		}
@@ -1224,6 +1225,16 @@ func GetCandidateSiblingOfIntermediateMaster(topologyRecovery *TopologyRecovery,
 	return nil, log.Errorf("topology_recovery: cannot find candidate sibling of %+v", intermediateMasterInstance.Key)
 }
 
+// tookOverSiblings returns whether a replica took over all the siblings that could be moved, given the ones that were lost
+func tookOverSiblings(lostReplicas [](*inst.Instance)) bool {
+	for _, replica := range lostReplicas {
+		if !replica.LeftBehind {
+			return false
+		}
+	}
+	return true
+}
+
 // RecoverDeadIntermediateMaster performs intermediate master recovery; complete logic inside
 func RecoverDeadIntermediateMaster(topologyRecovery *TopologyRecovery, skipProcesses bool) (successorInstance *inst.Instance, err error) {
 	topologyRecovery.Type = IntermediateMasterRecovery
@@ -1284,7 +1295,7 @@ func RecoverDeadIntermediateMaster(topologyRecovery *TopologyRecovery, skipProce
 		if regroupPromotedReplica != nil {
 			AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("- RecoverDeadIntermediateMaster: regrouped under %+v, with %d lost replicas", regroupPromotedReplica.Key, len(lostReplicas)))
 			topologyRecovery.ParticipatingInstanceKeys.AddKey(regroupPromotedReplica.Key)
-			if len(lostReplicas) == 0 && regroupError == nil {
+			if tookOverSiblings(lostReplicas) && regroupError == nil {
 				// Seems like the regroup worked flawlessly. The local replica took over all of its siblings.
 				// We can consider this host to be the successor.
 				successorInstance = regroupPromotedReplica
@@ -1397,6 +1408,15 @@ func checkAndRecoverDeadIntermediateMaster(analysisEntry inst.ReplicationAnalysi
 	return true, topologyRecovery, err
 }
 
+// lostInCoMasterRecovery returns the replicas that the recovery of a dead co-master lost. The other co-master is one of them
+// only if another replica was promoted. If nobody was, it is still the master that remains.
+func lostInCoMasterRecovery(lostReplicas [](*inst.Instance), promotedReplica *inst.Instance, otherCoMasterKey *inst.InstanceKey) [](*inst.Instance) {
+	if promotedReplica == nil {
+		return inst.RemoveInstance(lostReplicas, otherCoMasterKey)
+	}
+	return lostReplicas
+}
+
 // RecoverDeadCoMaster recovers a dead co-master, complete logic inside
 func RecoverDeadCoMaster(topologyRecovery *TopologyRecovery, skipProcesses bool) (promotedReplica *inst.Instance, lostReplicas [](*inst.Instance), err error) {
 	topologyRecovery.Type = CoMasterRecovery
@@ -1467,6 +1487,7 @@ func RecoverDeadCoMaster(topologyRecovery *TopologyRecovery, skipProcesses bool)
 			promotedReplica = nil
 		}
 	}
+	lostReplicas = lostInCoMasterRecovery(lostReplicas, promotedReplica, otherCoMasterKey)
 	if promotedReplica != nil {
 		if config.Config.DelayMasterPromotionIfSQLThreadNotUpToDate {
 			AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("Waiting to ensure the SQL thread catches up on %+v", promotedReplica.Key))
@@ -1501,8 +1522,9 @@ func RecoverDeadCoMaster(topologyRecovery *TopologyRecovery, skipProcesses bool)
 		postponedFunction := func() error {
 			AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("- RecoverDeadCoMaster: lost %+v replicas during recovery process; detaching them", len(lostReplicas)))
 			for _, replica := range lostReplicas {
-				replica := replica
-				_, _ = inst.DetachReplicaMasterHost(&replica.Key)
+				if _, err := inst.DetachLostReplicaMasterHost(&replica.Key); err != nil {
+					_ = AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("- lost replica %+v is not detached: %+v", replica.Key, err))
+				}
 			}
 			return nil
 		}
