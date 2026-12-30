@@ -2352,7 +2352,7 @@ func GetCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool) (*Inst
 }
 
 // getCandidateReplica is GetCandidateReplica. With requireAllReceived, it only returns a replica that executed every
-// transaction of the master that any of the replicas received.
+// transaction that any of the replicas received.
 func getCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool, requireAllReceived bool) (*Instance, [](*Instance), [](*Instance), [](*Instance), [](*Instance), error) {
 	var candidateReplica *Instance
 	aheadReplicas := [](*Instance){}
@@ -2388,11 +2388,7 @@ func getCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool, requir
 	} else {
 		var received gtidRanges
 		if requireAllReceived {
-			masterUUID := masterUUIDOf(master, replicas)
-			if masterUUID == "" {
-				_ = log.Warningf("GetCandidateReplica: server UUID of %+v is unknown; cannot tell which of its transactions the replicas received", *masterKey)
-			}
-			if received, err = receivedFromMaster(replicas, masterUUID); err != nil {
+			if received, err = receivedByReplicas(replicas); err != nil {
 				return nil, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, fmt.Errorf("GetCandidateReplica: %+v", err)
 			}
 			if received.isEmpty() {

@@ -8,33 +8,25 @@ import (
 // client was told that it is safe. The functions in this file find out whether a replica has everything that any other
 // replica received, before one is promoted and the others are moved below it, which deletes their relay logs.
 
-// masterUUIDOf returns the server UUID of a (possibly dead) master, or "" if neither the backend nor its replicas know it
-func masterUUIDOf(master *Instance, replicas []*Instance) string {
-	if master != nil && master.ServerUUID != "" {
-		return master.ServerUUID
-	}
-	for _, replica := range replicas {
-		if replica.MasterUUID != "" && replica.MasterUUID != "No" {
-			return replica.MasterUUID
-		}
-	}
-	return ""
-}
-
-// receivedFromMaster returns the transactions of the given master that at least one of the replicas received or executed.
-// It expects replicas that were read after they stopped receiving. A write on a replica itself doesn't count.
-func receivedFromMaster(replicas []*Instance, masterUUID string) (gtidRanges, error) {
+// receivedByReplicas returns the transactions that at least one of the replicas received, or executed and did not write itself.
+// It expects replicas that were read after they stopped receiving.
+// Whose UUID a transaction carries doesn't matter: a dead master passes on what it got from an earlier master, too.
+func receivedByReplicas(replicas []*Instance) (gtidRanges, error) {
 	received := gtidRanges{}
 	for _, replica := range replicas {
-		for _, set := range []string{replica.RetrievedGtidSet, replica.ExecutedGtidSet} {
-			ranges, err := parseGtidRanges(set)
-			if err != nil {
-				return nil, fmt.Errorf("cannot read the GTID sets of %+v: %+v", replica.Key, err)
-			}
-			received = received.union(ranges)
+		retrieved, err := parseGtidRanges(replica.RetrievedGtidSet)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read what %+v received: %+v", replica.Key, err)
 		}
+		// The relay log may be gone, so what was executed counts as well. But a write on the replica itself never came
+		// from the master, and must not stop the others from being promoted.
+		executed, err := parseGtidRanges(replica.ExecutedGtidSet)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read what %+v executed: %+v", replica.Key, err)
+		}
+		received = received.union(retrieved).union(executed.withoutUUID(replica.ServerUUID))
 	}
-	return received.retainUUID(masterUUID), nil
+	return received, nil
 }
 
 // missingFrom returns what is in this set and was not executed by the given instance

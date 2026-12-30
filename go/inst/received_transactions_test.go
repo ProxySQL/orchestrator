@@ -8,8 +8,6 @@ import (
 	test "github.com/proxysql/golib/tests"
 )
 
-const deadMasterUUID = uuidA
-
 var errCannotApply = errors.New("applier stopped on a duplicate key")
 
 // receivedScenario is a dead master that wrote transactions 1-9, and two replicas that stopped replicating.
@@ -52,6 +50,7 @@ func keysOf(instances []*Instance) string {
 }
 
 func TestReceivedTransactionsMissingFrom(t *testing.T) {
+	const uuidOfReplica, uuidOfGroup = "00019605-3333-3333-3333-333333333333", "00019606-4444-4444-4444-444444444444"
 	for _, c := range []struct {
 		description         string
 		retrieved, executed string // of the other replica
@@ -62,12 +61,21 @@ func TestReceivedTransactionsMissingFrom(t *testing.T) {
 		{"the other received more", uuidA + ":1-9", uuidA + ":1-7", uuidA + ":1-8", uuidA + ":9"},
 		{"the other executed more, and its relay log is gone", "", uuidA + ":1-9", uuidA + ":1-8", uuidA + ":9"},
 		{"the other is behind", uuidA + ":1-5", uuidA + ":1-5", uuidA + ":1-9", ""},
-		{"sets with line breaks, as MySQL returns them", uuidA + ":1-9,\n" + uuidB + ":1", "", uuidA + ":1-8", uuidA + ":9"},
+		{"sets with line breaks, as MySQL returns them", uuidA + ":1-9,\n" + uuidB + ":1", "", uuidA + ":1-8", uuidA + ":9," + uuidB + ":1"},
 		{"tagged transactions", uuidA + ":1-8:blue:1-2", "", uuidA + ":1-8:blue:1", uuidA + ":blue:2"},
-		{"a write on the replica itself is not from the master", uuidA + ":1-8", uuidA + ":1-8," + uuidB + ":1-3", uuidA + ":1-8", ""},
 		{"no GTID at all, as with MariaDB", "", "", "", ""},
+
+		// A was the master before B, and B has died
+		{"B wrote nothing yet, and only the other received A's last one", uuidA + ":1-9", uuidA + ":1-7", uuidA + ":1-8", uuidA + ":9"},
+		{"B wrote 1-5, and only the other received A's last one", uuidA + ":1-9," + uuidB + ":1-5", uuidA + ":1-7", uuidA + ":1-8," + uuidB + ":1-5", uuidA + ":9"},
+		{"the other executed A's last one, and its relay log is gone", uuidB + ":1-5", uuidA + ":1-9," + uuidB + ":1-5", uuidA + ":1-8," + uuidB + ":1-5", uuidA + ":9"},
+		{"the candidate has all of A's, but only in its executed set", uuidA + ":8-9," + uuidB + ":1-5", uuidA + ":1-9," + uuidB + ":1-5", uuidA + ":1-9," + uuidB + ":1-5", ""},
+
+		{"the group's UUID, as when the master is in a replication group", uuidOfGroup + ":1-9", uuidOfGroup + ":1-7", uuidOfGroup + ":1-8", uuidOfGroup + ":9"},
+		{"a write on the other replica itself did not come from the master", uuidA + ":1-8", uuidA + ":1-8," + uuidOfReplica + ":1-3", uuidA + ":1-8", ""},
+		{"such a write doesn't hide what is missing", uuidA + ":1-9", uuidA + ":1-7," + uuidOfReplica + ":1-3", uuidA + ":1-8", uuidA + ":9"},
 	} {
-		received, err := receivedFromMaster([]*Instance{{RetrievedGtidSet: c.retrieved, ExecutedGtidSet: c.executed}}, deadMasterUUID)
+		received, err := receivedByReplicas([]*Instance{{ServerUUID: uuidOfReplica, RetrievedGtidSet: c.retrieved, ExecutedGtidSet: c.executed}})
 		if err != nil {
 			t.Errorf("%s: %+v", c.description, err)
 			continue
@@ -81,26 +89,20 @@ func TestReceivedTransactionsMissingFrom(t *testing.T) {
 
 func TestReceivedTransactionsUnreadable(t *testing.T) {
 	// A set that cannot be read must never look empty
-	_, err := receivedFromMaster([]*Instance{{RetrievedGtidSet: "nonsense"}}, deadMasterUUID)
+	_, err := receivedByReplicas([]*Instance{{RetrievedGtidSet: "nonsense"}})
 	test.S(t).ExpectNotNil(err)
-	received, err := receivedFromMaster([]*Instance{{RetrievedGtidSet: uuidA + ":1"}}, deadMasterUUID)
+	_, err = receivedByReplicas([]*Instance{{ExecutedGtidSet: "nonsense"}})
+	test.S(t).ExpectNotNil(err)
+	received, err := receivedByReplicas([]*Instance{{RetrievedGtidSet: uuidA + ":1"}})
 	test.S(t).ExpectNil(err)
 	_, err = received.missingFrom(&Instance{ExecutedGtidSet: "nonsense"})
 	test.S(t).ExpectNotNil(err)
 }
 
-func TestMasterUUIDOf(t *testing.T) {
-	test.S(t).ExpectEquals(masterUUIDOf(&Instance{ServerUUID: uuidA}, []*Instance{{MasterUUID: uuidB}}), uuidA)
-	// The master was never read: its replicas know its UUID. "No" stands for a missing column.
-	test.S(t).ExpectEquals(masterUUIDOf(&Instance{}, []*Instance{{MasterUUID: ""}, {MasterUUID: "No"}, {MasterUUID: uuidB}}), uuidB)
-	test.S(t).ExpectEquals(masterUUIDOf(nil, []*Instance{{MasterUUID: uuidB}}), uuidB)
-	test.S(t).ExpectEquals(masterUUIDOf(nil, []*Instance{{}}), "")
-}
-
 func TestChooseDrainedCandidateReplica(t *testing.T) {
 	choose := func(replicas []*Instance, broken ...*Instance) (candidate *Instance, ahead, equal, later, cannot []*Instance, err error) {
 		sortInstances(replicas)
-		received, err := receivedFromMaster(replicas, deadMasterUUID)
+		received, err := receivedByReplicas(replicas)
 		test.S(t).ExpectNil(err)
 		return chooseDrainedCandidateReplica(replicas, drainOf(broken...), received)
 	}
@@ -125,6 +127,16 @@ func TestChooseDrainedCandidateReplica(t *testing.T) {
 			}
 		}
 	})
+	t.Run("nobody is chosen if what is missing came from an earlier master", func(t *testing.T) {
+		executedMost, receivedMost := receivedScenario() // all from A. Since then, B took over, wrote 1-5, and died
+		executedMost.RetrievedGtidSet, executedMost.ExecutedGtidSet = uuidB+":1-5", executedMost.ExecutedGtidSet+","+uuidB+":1-5"
+		receivedMost.RetrievedGtidSet += "," + uuidB + ":1-5"
+		candidate, _, _, _, _, err := choose([]*Instance{executedMost, receivedMost}, receivedMost)
+		test.S(t).ExpectTrue(candidate == nil)
+		if err == nil || !strings.Contains(err.Error(), "lacks "+uuidA+":9") {
+			t.Errorf("expected the error to name what is missing, got: %+v", err)
+		}
+	})
 	t.Run("the first replica is chosen if it has everything, although another one is broken", func(t *testing.T) {
 		executedMost, broken := receivedScenario()
 		broken.RetrievedGtidSet = uuidA + ":1-8"
@@ -140,7 +152,7 @@ func TestChooseDrainedCandidateReplica(t *testing.T) {
 		replicas := []*Instance{executedMost, &furthestBehind, receivedMost}
 		sortInstances(replicas)
 		before := keysOf(replicas)
-		received, err := receivedFromMaster(replicas, deadMasterUUID)
+		received, err := receivedByReplicas(replicas)
 		test.S(t).ExpectNil(err)
 		candidate, ahead, equal, later, cannot, err := chooseDrainedCandidateReplica(replicas, func(replica *Instance) (*Instance, error) {
 			drained = append(drained, replica)

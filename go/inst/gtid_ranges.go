@@ -114,12 +114,12 @@ func (set gtidRanges) difference(other gtidRanges) gtidRanges {
 	return result
 }
 
-// retainUUID keeps only transactions that originate from the given server, tagged ones included
-func (set gtidRanges) retainUUID(uuid string) gtidRanges {
+// withoutUUID leaves out the transactions that originate from the given server, tagged ones included
+func (set gtidRanges) withoutUUID(uuid string) gtidRanges {
 	uuid = strings.ToLower(uuid)
 	result := gtidRanges{}
 	for key, intervals := range set {
-		if key == uuid || strings.HasPrefix(key, uuid+":") {
+		if key != uuid && !strings.HasPrefix(key, uuid+":") {
 			result[key] = intervals
 		}
 	}
