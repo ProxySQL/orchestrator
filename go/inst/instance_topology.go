@@ -2314,7 +2314,10 @@ func GetCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool) (*Inst
 	remaining := replicas
 	for len(remaining) > 0 {
 		candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err = chooseCandidateReplica(remaining)
-		if err != nil || candidateReplica == nil {
+		// A replica that cannot supply others comes with an error, but recovery can promote it. The next step for a MariaDB
+		// replica can delete its relay log, so it has to be drained too.
+		drainAnyway := forRematchPurposes && candidateReplica != nil && candidateReplica.IsMariaDB() && candidateReplica.UsingMariaDBGTID
+		if candidateReplica == nil || (err != nil && !drainAnyway) {
 			return candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err
 		}
 		if !forRematchPurposes {
@@ -2329,6 +2332,9 @@ func GetCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool) (*Inst
 			continue
 		}
 		candidateReplica = drained
+		if err != nil {
+			return candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err
+		}
 		// Recompute sibling buckets against the drained candidate coordinates.
 		remaining = RemoveInstance(remaining, &candidateReplica.Key)
 		aheadReplicas = [](*Instance){}
