@@ -64,6 +64,8 @@ func TestGtidRangesUnionAndWithout(t *testing.T) {
 	test.S(t).ExpectEquals(union.String(), uuidA+":1-7,"+uuidB+":1")
 	test.S(t).ExpectEquals(mustRanges(t, uuidA+":1-7:blue:1,"+uuidB+":1").withoutUUID(uuidA).String(), uuidB+":1")
 	test.S(t).ExpectEquals(mustRanges(t, uuidA+":1-7,"+uuidB+":1").withoutUUID("").String(), uuidA+":1-7,"+uuidB+":1")
+	test.S(t).ExpectEquals(mustRanges(t, uuidA+":1-7:blue:1,"+uuidB+":1").ofServers(map[string]bool{uuidA: true}).String(), uuidA+":1-7,"+uuidA+":blue:1")
+	test.S(t).ExpectEquals(mustRanges(t, uuidA+":1-7:blue:1,"+uuidB+":1").intersection(mustRanges(t, uuidA+":5-9")).String(), uuidA+":5-7")
 	test.S(t).ExpectTrue(mustRanges(t, "").isEmpty())
 	// union must not change its operands
 	a := mustRanges(t, uuidA+":1-5")

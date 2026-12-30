@@ -2388,7 +2388,7 @@ func getCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool, requir
 	} else {
 		var received gtidRanges
 		if requireAllReceived {
-			if received, err = receivedByReplicas(replicas); err != nil {
+			if received, err = receivedByReplicas(replicas, master); err != nil {
 				return nil, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, fmt.Errorf("GetCandidateReplica: %+v", err)
 			}
 			if received.isEmpty() {

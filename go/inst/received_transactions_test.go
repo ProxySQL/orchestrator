@@ -75,7 +75,7 @@ func TestReceivedTransactionsMissingFrom(t *testing.T) {
 		{"a write on the other replica itself did not come from the master", uuidA + ":1-8", uuidA + ":1-8," + uuidOfReplica + ":1-3", uuidA + ":1-8", ""},
 		{"such a write doesn't hide what is missing", uuidA + ":1-9", uuidA + ":1-7," + uuidOfReplica + ":1-3", uuidA + ":1-8", uuidA + ":9"},
 	} {
-		received, err := receivedByReplicas([]*Instance{{ServerUUID: uuidOfReplica, RetrievedGtidSet: c.retrieved, ExecutedGtidSet: c.executed}})
+		received, err := receivedByReplicas([]*Instance{{ServerUUID: uuidOfReplica, RetrievedGtidSet: c.retrieved, ExecutedGtidSet: c.executed}}, nil)
 		if err != nil {
 			t.Errorf("%s: %+v", c.description, err)
 			continue
@@ -87,13 +87,67 @@ func TestReceivedTransactionsMissingFrom(t *testing.T) {
 	}
 }
 
+// A was the master before B, and B has died. What orchestrator last read from B tells which executed transactions can have
+// come from it. The candidate has executed A:1-8 and B:1-5, and the other replica's relay log is gone.
+func TestReceivedTransactionsComparedWithDeadMaster(t *testing.T) {
+	const uuidOfReplica, uuidOfSource, uuidOfGroup = "00019605-3333-3333-3333-333333333333", "00019607-5555-5555-5555-555555555555", "00019606-4444-4444-4444-444444444444"
+	const executedByCandidate = uuidA + ":1-8," + uuidB + ":1-5"
+	for _, c := range []struct {
+		description         string
+		master              *Instance // as last read
+		serverUUID          string    // of the other replica
+		retrieved, executed string    // of the other replica
+		missing             string
+	}{
+		{"a transaction of another source, through a second channel", &Instance{ServerUUID: uuidB, ExecutedGtidSet: executedByCandidate},
+			uuidOfReplica, uuidB + ":1-5", executedByCandidate + "," + uuidOfSource + ":1", ""},
+		{"a write from when the replica had another UUID", &Instance{ServerUUID: uuidB, ExecutedGtidSet: executedByCandidate},
+			uuidOfReplica, "", executedByCandidate + "," + uuidOfSource + ":7", ""},
+		{"a write on the replica itself", &Instance{ServerUUID: uuidB, ExecutedGtidSet: executedByCandidate},
+			uuidOfReplica, "", executedByCandidate + "," + uuidOfReplica + ":1-3", ""},
+
+		{"a transaction of A that B is known to have", &Instance{ServerUUID: uuidB, ExecutedGtidSet: uuidA + ":1-9," + uuidB + ":1-5"},
+			uuidOfReplica, "", uuidA + ":1-9," + uuidB + ":1-5", uuidA + ":9"},
+		{"a transaction of A that B got after it was last read", &Instance{ServerUUID: uuidB, ExecutedGtidSet: uuidA + ":1-3"},
+			uuidOfReplica, "", uuidA + ":1-9," + uuidB + ":1-5", uuidA + ":9"},
+		{"A's first transaction, B was last read when it replicated from A and had none", &Instance{ServerUUID: uuidB, AncestryUUID: uuidA + "," + uuidB, ExecutedGtidSet: uuidOfGroup + ":1"},
+			uuidOfReplica, "", uuidA + ":1-9," + uuidB + ":1-5", uuidA + ":9"},
+		{"B's own transactions, written after it was last read", &Instance{ServerUUID: uuidB, ExecutedGtidSet: uuidA + ":1-8"},
+			uuidOfReplica, "", uuidA + ":1-8," + uuidB + ":1-6", uuidB + ":6"},
+		{"A is a replica now, and only it has its last transaction, which B had, too", &Instance{ServerUUID: uuidB, ExecutedGtidSet: uuidA + ":1-9"},
+			uuidA, "", uuidA + ":1-9", uuidA + ":9"},
+		{"A is a replica now, with a write that B never had", &Instance{ServerUUID: uuidB, ExecutedGtidSet: uuidA + ":1-8"},
+			uuidA, "", uuidA + ":1-9", ""},
+		{"what was received counts, whatever is known about B", &Instance{ServerUUID: uuidB, ExecutedGtidSet: executedByCandidate},
+			uuidOfReplica, uuidOfGroup + ":1", executedByCandidate, uuidOfGroup + ":1"},
+		{"a tagged transaction of A, after B was last read", &Instance{ServerUUID: uuidB, ExecutedGtidSet: uuidA + ":1-8"},
+			uuidOfReplica, "", uuidA + ":1-8:blue:1", uuidA + ":blue:1"},
+
+		// Nothing is known about B: rather refuse than lose a transaction
+		{"B was never read", nil, uuidOfReplica, "", uuidA + ":1-9", uuidA + ":9"},
+		{"B's GTID set is not known", &Instance{ServerUUID: uuidB}, uuidOfReplica, "", uuidA + ":1-9", uuidA + ":9"},
+		{"B's GTID set cannot be read", &Instance{ServerUUID: uuidB, ExecutedGtidSet: "nonsense"}, uuidOfReplica, "", uuidA + ":1-9", uuidA + ":9"},
+	} {
+		received, err := receivedByReplicas([]*Instance{{ServerUUID: c.serverUUID, MasterUUID: uuidB, RetrievedGtidSet: c.retrieved, ExecutedGtidSet: c.executed}}, c.master)
+		if err != nil {
+			t.Errorf("%s: %+v", c.description, err)
+			continue
+		}
+		missing, err := received.missingFrom(&Instance{ExecutedGtidSet: executedByCandidate})
+		test.S(t).ExpectNil(err)
+		if missing.String() != c.missing {
+			t.Errorf("%s: expected %q to be missing, got %q", c.description, c.missing, missing)
+		}
+	}
+}
+
 func TestReceivedTransactionsUnreadable(t *testing.T) {
 	// A set that cannot be read must never look empty
-	_, err := receivedByReplicas([]*Instance{{RetrievedGtidSet: "nonsense"}})
+	_, err := receivedByReplicas([]*Instance{{RetrievedGtidSet: "nonsense"}}, nil)
 	test.S(t).ExpectNotNil(err)
-	_, err = receivedByReplicas([]*Instance{{ExecutedGtidSet: "nonsense"}})
+	_, err = receivedByReplicas([]*Instance{{ExecutedGtidSet: "nonsense"}}, nil)
 	test.S(t).ExpectNotNil(err)
-	received, err := receivedByReplicas([]*Instance{{RetrievedGtidSet: uuidA + ":1"}})
+	received, err := receivedByReplicas([]*Instance{{RetrievedGtidSet: uuidA + ":1"}}, nil)
 	test.S(t).ExpectNil(err)
 	_, err = received.missingFrom(&Instance{ExecutedGtidSet: "nonsense"})
 	test.S(t).ExpectNotNil(err)
@@ -102,7 +156,7 @@ func TestReceivedTransactionsUnreadable(t *testing.T) {
 func TestChooseDrainedCandidateReplica(t *testing.T) {
 	choose := func(replicas []*Instance, broken ...*Instance) (candidate *Instance, ahead, equal, later, cannot []*Instance, err error) {
 		sortInstances(replicas)
-		received, err := receivedByReplicas(replicas)
+		received, err := receivedByReplicas(replicas, nil)
 		test.S(t).ExpectNil(err)
 		return chooseDrainedCandidateReplica(replicas, drainOf(broken...), received)
 	}
@@ -137,6 +191,20 @@ func TestChooseDrainedCandidateReplica(t *testing.T) {
 			t.Errorf("expected the error to name what is missing, got: %+v", err)
 		}
 	})
+	t.Run("a must_not replica with a second source doesn't stop the others from being chosen", func(t *testing.T) {
+		candidateReplica, reporting := receivedScenario()
+		reporting.RetrievedGtidSet, reporting.ExecutedGtidSet = uuidA+":1-8", uuidA+":1-8,"+uuidB+":1"
+		reporting.PromotionRule = MustNotPromoteRule
+		replicas := []*Instance{candidateReplica, reporting}
+		sortInstances(replicas)
+		received, err := receivedByReplicas(replicas, &Instance{ServerUUID: uuidA, ExecutedGtidSet: uuidA + ":1-8"})
+		test.S(t).ExpectNil(err)
+		chosen, _, _, _, _, err := chooseDrainedCandidateReplica(replicas, drainOf(), received)
+		test.S(t).ExpectNil(err)
+		if chosen == nil || !chosen.Key.Equals(&candidateReplica.Key) {
+			t.Errorf("expected %+v to be chosen, got %+v", candidateReplica.Key, chosen)
+		}
+	})
 	t.Run("the first replica is chosen if it has everything, although another one is broken", func(t *testing.T) {
 		executedMost, broken := receivedScenario()
 		broken.RetrievedGtidSet = uuidA + ":1-8"
@@ -152,7 +220,7 @@ func TestChooseDrainedCandidateReplica(t *testing.T) {
 		replicas := []*Instance{executedMost, &furthestBehind, receivedMost}
 		sortInstances(replicas)
 		before := keysOf(replicas)
-		received, err := receivedByReplicas(replicas)
+		received, err := receivedByReplicas(replicas, nil)
 		test.S(t).ExpectNil(err)
 		candidate, ahead, equal, later, cannot, err := chooseDrainedCandidateReplica(replicas, func(replica *Instance) (*Instance, error) {
 			drained = append(drained, replica)
