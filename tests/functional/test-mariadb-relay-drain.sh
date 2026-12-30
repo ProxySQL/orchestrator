@@ -485,7 +485,7 @@ print(max([r.get('Id', 0) for r in json.load(sys.stdin).get('data') or []] or [0
             sleep 0.5
         done
         if [ -n "$MASTER_POS" ] && [ "$IO_POS" = "$MASTER_POS" ]; then
-            pass "$r received everything ($IO_POS), and its SQL thread is held up"
+            pass "$r received everything ($IO_POS)"
         else
             fail "$r received $IO_POS, expected $MASTER_POS"
             summary
@@ -493,6 +493,16 @@ print(max([r.get('Id', 0) for r in json.load(sys.stdin).get('data') or []] or [0
     done
 
     PREVIOUS_ID=$(last_recovery_id)
+    # Without this, the test would also pass if a lock was never taken, or already ended
+    for r in mysql2 mysql3; do
+        APPLIED=$(relay_query "$r" "SELECT @@global.gtid_slave_pos")
+        if [ -n "$APPLIED" ] && [ "${APPLIED##*-}" -lt "${MASTER_POS##*-}" ]; then
+            pass "$r applied only up to $APPLIED: its SQL thread is held up"
+        else
+            fail "$r applied up to '$APPLIED', expected less than $MASTER_POS: the lock does not hold up its SQL thread"
+            summary
+        fi
+    done
     echo "Stopping mysql1 (master) to force failover..."
     $COMPOSE stop -t 2 mysql1
 
