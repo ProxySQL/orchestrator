@@ -493,7 +493,10 @@ print(max([r.get('Id', 0) for r in json.load(sys.stdin).get('data') or []] or [0
     done
 
     PREVIOUS_ID=$(last_recovery_id)
-    # Without this, the test would also pass if a lock was never taken, or already ended
+    echo "Stopping mysql1 (master) to force failover..."
+    $COMPOSE stop -t 2 mysql1
+    # Without this, the test would also pass if a lock was never taken, or already ended. Checked after the stop: a
+    # replica that is still behind now is held up, not just slow, because it applies this few transactions at once
     for r in mysql2 mysql3; do
         APPLIED=$(relay_query "$r" "SELECT @@global.gtid_slave_pos")
         if [ -n "$APPLIED" ] && [ "${APPLIED##*-}" -lt "${MASTER_POS##*-}" ]; then
@@ -503,8 +506,6 @@ print(max([r.get('Id', 0) for r in json.load(sys.stdin).get('data') or []] or [0
             summary
         fi
     done
-    echo "Stopping mysql1 (master) to force failover..."
-    $COMPOSE stop -t 2 mysql1
 
     SUCCESSOR=""
     for i in $(seq 1 150); do
