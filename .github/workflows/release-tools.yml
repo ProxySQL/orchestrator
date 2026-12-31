@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release*.yml'
+      - 'script/install.sh'
       - 'script/release.py'
       - 'script/sign-release.py'
       - 'tests/release/**'
@@ -11,9 +12,13 @@ on:
     branches: [master]
     paths:
       - '.github/workflows/release*.yml'
+      - 'script/install.sh'
       - 'script/release.py'
       - 'script/sign-release.py'
       - 'tests/release/**'
+  schedule:
+    - cron: '43 3 * * 1'  # Weekly install of the latest release, Monday at 03:43 UTC
+  workflow_dispatch:
 
 # Keep the latest revision of each PR; independent push, schedule and manual runs can finish.
 concurrency:
@@ -33,5 +38,49 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y gnupg rpm
         command -v gpg rpm rpmkeys rpmbuild rpmsign
-    - name: Test inventory, release guards and real signing
+    - name: Test inventory, release guards, real signing and the installer
       run: python3 -m unittest discover -s tests/release -v
+
+  # Installs the published packages, so it also finds a renamed file or a
+  # change in a distribution. That is why it runs every week.
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image:
+        - ubuntu:22.04
+        - ubuntu:24.04
+        - debian:12
+        - rockylinux:9
+        - amazonlinux:2023
+        - fedora:43
+        expected: [all]
+        include:
+        - {runner: ubuntu-24.04, image: 'ubuntu:20.04', expected: client-only}
+        - {runner: ubuntu-24.04, image: 'rockylinux:8', expected: client-only}
+        - {runner: ubuntu-24.04, image: 'opensuse/leap:15.6', expected: unsupported}
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install for real in ${{ matrix.image }}
+      run: |
+        docker run --rm -v "$PWD:/src:ro" '${{ matrix.image }}' \
+          bash /src/tests/release/install-in-container.sh '${{ matrix.expected }}'
+
+  # The address in the docs serves master, so this is the first real use of a
+  # merged change.
+  documented-command:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Run the command from the docs, at this commit
+      env:
+        SCRIPT_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/script/install.sh
+      run: |
+        set -o pipefail
+        curl -fsSL "$SCRIPT_URL" | sudo bash -s -- orchestrator-client
+        curl -fsSL "$SCRIPT_URL" | sudo bash
+    - name: Compare the glibc in the script with what the latest release needs
+      run: tests/release/check-glibc.sh /usr/local/orchestrator/orchestrator
