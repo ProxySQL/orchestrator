@@ -114,17 +114,36 @@ func (set gtidRanges) difference(other gtidRanges) gtidRanges {
 	return result
 }
 
-// retainUUID keeps only transactions that originate from the given server, tagged ones included
-func (set gtidRanges) retainUUID(uuid string) gtidRanges {
+// withoutUUID leaves out the transactions that originate from the given server, tagged ones included
+func (set gtidRanges) withoutUUID(uuid string) gtidRanges {
 	uuid = strings.ToLower(uuid)
 	result := gtidRanges{}
 	for key, intervals := range set {
-		if key == uuid || strings.HasPrefix(key, uuid+":") {
+		if key != uuid && !strings.HasPrefix(key, uuid+":") {
 			result[key] = intervals
 		}
 	}
 	return result
 }
+
+// intersection returns what is in both sets
+func (set gtidRanges) intersection(other gtidRanges) gtidRanges {
+	return set.difference(set.difference(other))
+}
+
+// ofServers keeps only transactions that originate from the given servers, tagged ones included
+func (set gtidRanges) ofServers(uuids map[string]bool) gtidRanges {
+	result := gtidRanges{}
+	for key, intervals := range set {
+		if uuids[gtidServerUUID(key)] {
+			result[key] = intervals
+		}
+	}
+	return result
+}
+
+// gtidServerUUID returns the UUID in a key of gtidRanges, without the tag
+func gtidServerUUID(key string) string { return strings.SplitN(key, ":", 2)[0] }
 
 // isSubsetOf tells whether the other set has everything that is in this set
 func (set gtidRanges) isSubsetOf(other gtidRanges) bool { return set.difference(other).isEmpty() }

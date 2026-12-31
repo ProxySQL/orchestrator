@@ -38,6 +38,7 @@ type ChannelStatus struct {
 	ChannelName                 string
 	MasterKey                   InstanceKey
 	MasterUUID                  string
+	RetrievedGtidSet            string
 	ReplicationIOThreadRunning  bool
 	ReplicationSQLThreadRunning bool
 	ReplicationIOThreadState    ReplicationThreadState
@@ -105,6 +106,7 @@ type Instance struct {
 	SecondsBehindMaster   sql.NullInt64
 	SQLDelay              uint
 	ExecutedGtidSet       string
+	RetrievedGtidSet      string // Only known when read from the instance itself, not from the backend
 	GtidPurged            string
 	GtidErrant            string
 

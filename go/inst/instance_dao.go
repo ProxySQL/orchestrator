@@ -545,6 +545,7 @@ func ReadTopologyInstanceBufferable(instanceKey *InstanceKey, bufferWrites bool,
 		channelStatus := ChannelStatus{
 			ChannelName:               channelName,
 			MasterUUID:                m.GetStringD(instance.QSP.master_uuid(), "No"),
+			RetrievedGtidSet:          m.GetStringD("Retrieved_Gtid_Set", ""),
 			HasReplicationCredentials: (user != ""),
 			ReplicationIOThreadState:  ReplicationThreadStateFromStatus(m.GetString(instance.QSP.slave_io_running())),
 			ReplicationSQLThreadState: ReplicationThreadStateFromStatus(m.GetString(instance.QSP.slave_sql_running())),
@@ -596,6 +597,7 @@ func ReadTopologyInstanceBufferable(instanceKey *InstanceKey, bufferWrites bool,
 		instance.UsingOracleGTID = channelStatus.UsingOracleGTID
 		instance.UsingMariaDBGTID = channelStatus.UsingMariaDBGTID
 		instance.MasterUUID = channelStatus.MasterUUID
+		instance.RetrievedGtidSet = channelStatus.RetrievedGtidSet
 		instance.HasReplicationFilters = channelStatus.HasReplicationFilters
 
 		// Remember master hostname:port. Once we update resolve cache below
@@ -646,6 +648,7 @@ func ReadTopologyInstanceBufferable(instanceKey *InstanceKey, bufferWrites bool,
 			instance.UsingOracleGTID = ch.UsingOracleGTID
 			instance.UsingMariaDBGTID = ch.UsingMariaDBGTID
 			instance.MasterUUID = ch.MasterUUID
+			instance.RetrievedGtidSet = ch.RetrievedGtidSet
 			instance.HasReplicationFilters = ch.HasReplicationFilters
 			instance.SecondsBehindMaster = ch.SecondsBehindMaster
 			if instance.SecondsBehindMaster.Valid && instance.SecondsBehindMaster.Int64 < 0 {
