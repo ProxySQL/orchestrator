@@ -235,6 +235,14 @@ function addModalAlert(alertText) {
   return false;
 }
 
+function buildDowntimeSummary(jquery, node) {
+  return jquery("<span/>").append(
+    jquery("<span/>").text("Downtimed by "),
+    jquery("<strong/>").text(node.DowntimeOwner),
+    jquery("<span/>").text(" until " + node.DowntimeEndTimestamp)
+  );
+}
+
 function openNodeModal(node) {
   if (!node) {
     return false;
@@ -520,10 +528,8 @@ function openNodeModal(node) {
   });
 
   if (node.IsDowntimed) {
-    $('#node_modal .end-downtime .panel-heading').html("Downtimed by <strong>" + node.DowntimeOwner + "</strong> until " + node.DowntimeEndTimestamp);
-    $('#node_modal .end-downtime .panel-body').html(
-      node.DowntimeReason
-    );
+    $('#node_modal .end-downtime .card-header').empty().append(buildDowntimeSummary($, node));
+    $('#node_modal .end-downtime .card-body').text(node.DowntimeReason);
     $('#node_modal .begin-downtime').hide();
     $('#node_modal button[data-btn=begin-downtime]').hide();
 
