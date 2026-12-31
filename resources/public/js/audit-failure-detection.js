@@ -12,6 +12,14 @@ function buildFailureDetectionLink(jquery, label, routePrefix, routeSegment, app
     .attr("href", appUrlFunction(routePrefix + failureDetectionRouteSegment(routeSegment)));
 }
 
+// A detection that led to no recovery has recovery id 0, and the page for id 0 lists every recovery.
+function buildRelatedRecovery(jquery, recoveryId, appUrlFunction) {
+  if (!recoveryId || String(recoveryId) === "0") {
+    return jquery("<span/>").text("No related recovery");
+  }
+  return buildFailureDetectionLink(jquery, "Related recovery", "/web/audit-recovery/id/", recoveryId, appUrlFunction);
+}
+
 function buildFailureDetectionMoreInfo(jquery, audit, changelog, appUrlFunction, getInstanceTitleFunction) {
   var container = jquery("<div/>");
   container.append(jquery("<div/>").append(
@@ -55,13 +63,7 @@ function buildFailureDetectionMoreInfo(jquery, audit, changelog, appUrlFunction,
   }
 
   container.append(
-    jquery("<div/>").append(buildFailureDetectionLink(
-      jquery,
-      "Related recovery",
-      "/web/audit-recovery/id/",
-      audit.RelatedRecoveryId,
-      appUrlFunction
-    )),
+    jquery("<div/>").append(buildRelatedRecovery(jquery, audit.RelatedRecoveryId, appUrlFunction)),
     jquery("<div/>").append(
       jquery("<span/>").text("Processed by "),
       jquery("<code/>").text(audit.ProcessingNodeHostname)
