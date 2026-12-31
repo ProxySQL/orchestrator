@@ -92,7 +92,7 @@ sleep 10
 test_endpoint "GET /api/v2/instances/mysql3/3306/channels" "$ORC_URL/api/v2/instances/mysql3/3306/channels" "200"
 
 CHANNELS_BODY=$(curl -s --max-time 10 "$ORC_URL/api/v2/instances/mysql3/3306/channels" 2>&1)
-if echo "$CHANNELS_BODY" | grep -q "extra"; then
+if grep -q "extra" <<< "$CHANNELS_BODY"; then
     pass "Channel 'extra' listed in instance channels API"
 else
     fail "Channel 'extra' not found in instance channels API" "Body: $(echo "$CHANNELS_BODY" | head -c 300)"
@@ -103,7 +103,7 @@ echo ""
 echo "--- Test 3: Instance data includes channel info ---"
 
 INSTANCE_DATA=$(curl -s --max-time 10 "$ORC_URL/api/instance/mysql3/3306" 2>&1)
-if echo "$INSTANCE_DATA" | grep -qi "channel\|replicat"; then
+if grep -qi "channel\|replicat" <<< "$INSTANCE_DATA"; then
     pass "Instance data for mysql3 includes replication/channel info"
 else
     skip "Instance data for mysql3 may not expose channel info in this version"
