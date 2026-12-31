@@ -1104,23 +1104,52 @@ Cleanup:
 	return instance, err
 }
 
+// checkAppliedAllReceived returns an error if a replica did not apply all it received, or if that is unknown
+func checkAppliedAllReceived(instance *Instance) error {
+	if instance.SQLThreadUpToDate() {
+		return nil
+	}
+	if instance.IsMariaDB() && instance.UsingMariaDBGTID {
+		// The coordinates never match if the master died while it sent a transaction
+		return checkMariaDBAppliedAllReceived(instance, &instance.Key)
+	}
+	return fmt.Errorf("read: %+v, exec: %+v", instance.ReadBinlogCoordinates, instance.ExecBinlogCoordinates)
+}
+
 // DetachLostReplicaMasterHost is DetachReplicaMasterHost for a replica that a recovery could not move. It returns an error,
-// and changes nothing, if the replica did not apply all it received. To detach it, both threads are stopped and its master
+// and does not detach it, if the replica did not apply all it received. To detach it, both threads are stopped and its master
 // is changed. MySQL and MariaDB both delete the relay log then, and that can hold the last copy of a transaction.
 func DetachLostReplicaMasterHost(instanceKey *InstanceKey) (*Instance, error) {
 	instance, err := ReadTopologyInstance(instanceKey)
 	if err != nil {
 		return instance, err
 	}
-	if !instance.SQLThreadUpToDate() {
-		err := fmt.Errorf("read: %+v, exec: %+v", instance.ReadBinlogCoordinates, instance.ExecBinlogCoordinates)
-		if instance.IsMariaDB() && instance.UsingMariaDBGTID {
-			// The coordinates never match if the master died while it sent a transaction
-			err = checkMariaDBAppliedAllReceived(instance, instanceKey)
+	if err := checkAppliedAllReceived(instance); err != nil {
+		return instance, log.Errorf("not detaching %+v, because that deletes its relay log, and it did not apply all of it yet. %+v", *instanceKey, err)
+	}
+	if !instance.IsReplica() || instance.IsBinlogServer() || instance.MasterKey.IsDetached() || instance.ReplicationIOThreadState.IsStopped() {
+		return DetachReplicaMasterHost(instanceKey)
+	}
+	// If the master is back, more can have arrived since. So check again when nothing more can arrive.
+	channelName := ""
+	if len(instance.ReplicationChannels) > 1 {
+		channelName = instance.ManagedChannelName
+	}
+	if _, err := ExecInstance(instanceKey, instance.QSP.StopReplicaIOThreadForChannel(channelName)); err != nil {
+		return instance, log.Errore(err)
+	}
+	instance, err = ReadTopologyInstance(instanceKey)
+	if err == nil {
+		err = checkAppliedAllReceived(instance)
+	}
+	if err != nil {
+		// Without a running SQL thread, starting the IO thread deletes the relay log of a MariaDB replica that uses GTID
+		if instance != nil && instance.ReplicationSQLThreadState.IsRunning() {
+			if _, startErr := ExecInstance(instanceKey, instance.QSP.StartReplicaIOThreadForChannel(channelName)); startErr != nil {
+				_ = log.Errore(startErr)
+			}
 		}
-		if err != nil {
-			return instance, log.Errorf("not detaching %+v, because that deletes its relay log, and it did not apply all of it yet. %+v", *instanceKey, err)
-		}
+		return instance, log.Errorf("not detaching %+v, because that deletes its relay log, and more arrived that it did not apply yet. %+v", *instanceKey, err)
 	}
 	return DetachReplicaMasterHost(instanceKey)
 }

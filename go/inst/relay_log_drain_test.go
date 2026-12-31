@@ -186,6 +186,9 @@ func (fake *fakeMariaDBReplica) query(query string) (columns []string, rows [][]
 	case lower == "start slave sql_thread":
 		start()
 		fake.sqlRunning = "Yes"
+	case lower == "start slave io_thread":
+		start()
+		fake.ioRunning = "Yes"
 	case lower == "stop slave":
 		stopIO()
 		fake.sqlRunning = "No"
@@ -670,5 +673,30 @@ func TestLostReplicaIsDetachedOnlyIfItAppliedEverything(t *testing.T) {
 	}
 	if statements := strings.Join(upToDate.statements, "; "); !strings.Contains(statements, "change master to master_host='//127.0.0.2'") {
 		t.Errorf("expected the replica to be detached, got: %s", statements)
+	}
+}
+
+// If the old master is back, a transaction can arrive after the check that the replica applied everything
+func TestLostReplicaKeepsATransactionThatArrivesDuringDetach(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	for _, tt := range []struct {
+		name, usingGTID, sqlRunning, ioAfter string
+	}{
+		{"MariaDB GTID", "Slave_Pos", "Yes", "Yes"},
+		{"without GTID", "No", "Yes", "Yes"},
+		// With both threads stopped, starting one of them would delete the relay log
+		{"MariaDB GTID, SQL thread stopped", "Slave_Pos", "No", "No"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replica := &fakeMariaDBReplica{ioRunning: "Yes", sqlRunning: tt.sqlRunning, usingGTID: tt.usingGTID, received: 20, applied: 20, arrivesAtStop: 1}
+			instance := newFakeMariaDBReplica(t, replica)
+			if _, err := DetachLostReplicaMasterHost(&instance.Key); err == nil {
+				t.Errorf("expected an error: the replica did not apply the transaction that arrived last")
+			}
+			replica.expect(t, tt.ioAfter, tt.sqlRunning, 20, 0)
+			if statements := strings.Join(replica.statements, "; "); strings.Contains(statements, "change master") {
+				t.Errorf("expected the replica not to be detached, got: %s", statements)
+			}
+		})
 	}
 }

@@ -179,7 +179,7 @@ And, in the event a recovery was successful:
 - `{successorBinlogCoordinates}`
 - `{successorAlias}`
 
-After a dead intermediate master, the successor is the replica that took over its siblings. That is also so if a sibling could not apply its relay log in time, or stopped answering. `{lostReplicas}` is empty for this type of recovery: see the recovery's log for the replicas that were left behind.
+After a dead intermediate master, the successor depends on where its replicas went. If they were moved below a sibling of the dead intermediate master, it is that sibling. Otherwise it is the replica that took over the others, also if one of those could not apply its relay log in time, or stopped answering. If no replica took over, and they were moved below the master above, it is that master. `{lostReplicas}` is empty for this type of recovery: see the recovery's log for the replicas that were left behind.
 
 ### MySQL Configuration
 
