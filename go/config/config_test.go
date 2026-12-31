@@ -231,3 +231,8 @@ func TestHttpAdvertise(t *testing.T) {
 		test.S(t).ExpectNotNil(err)
 	}
 }
+
+func TestFailMasterPromotionIfTransactionsMissing(t *testing.T) {
+	// Losing transactions has to be an explicit choice
+	test.S(t).ExpectTrue(newConfiguration().FailMasterPromotionIfTransactionsMissing)
+}

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Issue #106: MariaDB / SQL-stopped relay drain and false DeadMaster avoidance.
 # Works on MariaDB and MySQL topologies (SQL_THREAD stop + unapplied relay + failover).
+# Issue #145: a replica must not be promoted without a transaction that another replica received (MySQL only).
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 source tests/functional/lib.sh
@@ -393,17 +394,170 @@ else
     fail "No successful recovery within 90s"
 fi
 
+# ----------------------------------------------------------------
+# Tests 3 and 4: only mysql3 received the last transaction. mysql2 has executed everything
+# that it received, so its relay log is drained, but promoting it would lose that transaction.
+
+# Run SQL on a container, or read a single value from it
+run_sql() {
+    $COMPOSE exec -T "$1" mysql -uroot -ptestpass -Nse "$2" 2>/dev/null | tr -d '\r'
+}
+
+# wait_until SECONDS COMMAND...: retry every second
+wait_until() {
+    local seconds="$1" i
+    shift
+    for i in $(seq 1 "$seconds"); do
+        "$@" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+has_row() { [ "$(run_sql "$1" "SELECT COUNT(*) FROM orch_relay_test.t WHERE id=$2")" = "1" ]; }
+
+# Has the replica received every transaction that mysql1 committed, applied or not?
+received_all_of_mysql1() {
+    local committed
+    committed=$(run_sql mysql1 "SELECT REPLACE(@@global.gtid_executed, '\n', '')" | sed 's/\\n//g')
+    [ "$(run_sql "$1" "SELECT GTID_SUBSET('$committed', CONCAT_WS(',', @@global.gtid_executed, (SELECT RECEIVED_TRANSACTION_SET FROM performance_schema.replication_connection_status WHERE CHANNEL_NAME='')))")" = "1" ]
+}
+
+orchestrator_sees_two_replicas() {
+    curl -s --max-time 10 "$ORC_URL/api/instance-replicas/mysql1/3306" 2>/dev/null |
+        python3 -c "import json, sys; sys.exit(0 if len(json.load(sys.stdin)) == 2 else 1)" 2>/dev/null
+}
+
+# mysql1 is the master again, and orchestrator is ready to fail it over again
+prepare_next_failover() {
+    # setup-replication.sh does not manage to stop a running replica on 5.7, and then cannot re-point it
+    run_sql mysql2 "$STOP_REPLICA"
+    run_sql mysql3 "$STOP_REPLICA"
+    ensure_flat_topology
+    curl -s --max-time 10 "$ORC_URL/api/ack-all-recoveries?comment=functional-test" >/dev/null 2>&1
+    for r in mysql1 mysql2 mysql3; do
+        curl -s --max-time 10 "$ORC_URL/api/end-downtime/$r/3306" >/dev/null 2>&1
+    done
+    if ! wait_until 60 orchestrator_sees_two_replicas; then
+        fail "orchestrator does not see both replicas below mysql1"
+        summary
+    fi
+    RECOVERIES_BEFORE=$(recovery_field all)
+}
+
+# Prints a field of the newest finished recovery of a dead master that is not in RECOVERIES_BEFORE; "all" prints known UIDs
+recovery_field() {
+    curl -s --max-time 10 "$ORC_URL/api/audit-recovery" 2>/dev/null | BEFORE="${RECOVERIES_BEFORE:-}" python3 -c "
+import json, os, sys
+recoveries = json.load(sys.stdin) or []
+if sys.argv[1] == 'all':
+    print(' '.join(r['UID'] for r in recoveries))
+    sys.exit(0)
+for r in recoveries:
+    if r['UID'] in os.environ['BEFORE'].split() or not r['AnalysisEntry']['Analysis'].startswith('DeadMaster') or not r.get('RecoveryEndTimestamp'):
+        continue
+    print({'successful': r['IsSuccessful'], 'successor': (r.get('SuccessorKey') or {}).get('Hostname', ''), 'errors': ' '.join(r.get('AllErrors') or [])}[sys.argv[1]])
+    break
+" "$1" 2>/dev/null
+}
+
+recovery_finished() { [ -n "$(recovery_field successful)" ]; }
+
+if [ "$IS_MARIADB" = "true" ]; then
+    skip "Tests 3 and 4 need Oracle GTID"
+else
+    STOP_IO_THREAD="${STOP_SQL_THREAD/SQL_THREAD/IO_THREAD}"
+
+    # These recoveries wait for a replica to catch up. That takes longer than the 10 seconds after which the shared
+    # config allows another recovery of the same master, and two at once get in each other's way.
+    $COMPOSE exec -T orchestrator sh -c "echo '{\"RecoveryPeriodBlockSeconds\": 600}' > /tmp/long-block.conf.json"
+    curl -s --max-time 10 "$ORC_URL/api/reload-configuration?config=/tmp/long-block.conf.json" | grep -q '"Code":"OK"' ||
+        fail "Cannot raise RecoveryPeriodBlockSeconds"
+
+    echo ""
+    echo "--- Test 3: nobody is promoted if the only replica with the last transaction cannot apply it ---"
+    prepare_next_failover
+
+    # mysql3 stops on a duplicate key. Its receiver goes on.
+    run_sql mysql3 "SET GLOBAL super_read_only=0; SET sql_log_bin=0; INSERT INTO orch_relay_test.t VALUES (10, 'local')"
+    run_sql mysql1 "INSERT INTO orch_relay_test.t VALUES (10, 'breaks_mysql3')"
+    wait_until 30 has_row mysql2 10 || fail "mysql2 never applied id=10"
+    run_sql mysql2 "$STOP_IO_THREAD"
+    run_sql mysql1 "INSERT INTO orch_relay_test.t VALUES (11, 'only_on_mysql3')"
+    if wait_until 30 received_all_of_mysql1 mysql3 && ! received_all_of_mysql1 mysql2 && ! has_row mysql3 11; then
+        pass "Only mysql3 received id=11, and it cannot apply it"
+    else
+        fail "Test 3 is not set up as intended"
+        summary
+    fi
+
+    $COMPOSE stop mysql1
+    if wait_until 150 recovery_finished; then
+        [ "$(recovery_field successful)" = "False" ] && pass "The recovery is recorded as failed" ||
+            fail "The recovery is recorded as successful; successor=$(recovery_field successor)"
+        recovery_field errors | grep -q "mysql2:3306: it lacks" && pass "The recovery says what mysql2 lacks" ||
+            fail "The recovery does not say what mysql2 lacks" "$(recovery_field errors)"
+    else
+        fail "No finished recovery within 150s"
+    fi
+    for r in mysql2 mysql3; do
+        [ "$(run_sql "$r" "SELECT @@global.read_only")" = "1" ] && pass "$r is still read-only" || fail "$r was opened for writes"
+    done
+    # Moving mysql3 below another server would delete its relay log, and with it the only copy
+    [ "$(run_sql mysql3 "SELECT HOST FROM performance_schema.replication_connection_configuration WHERE CHANNEL_NAME=''")" = "mysql1" ] &&
+        pass "mysql3 was not re-pointed" || fail "mysql3 was re-pointed"
+
+    # An operator resolves the conflict, and nothing is lost
+    run_sql mysql3 "SET sql_log_bin=0; DELETE FROM orch_relay_test.t WHERE id=10"
+    run_sql mysql3 "$START_SQL_THREAD"
+    wait_until 30 has_row mysql3 11 && pass "id=11 could still be applied from mysql3's relay log" || fail "id=11 is lost"
+
+    echo ""
+    echo "--- Test 4: a slow replica is promoted if only that one received the last transaction ---"
+    prepare_next_failover
+
+    # The backlog takes 25 seconds on mysql3, and no time elsewhere. That is longer than orchestrator waits before it
+    # ranks the replicas, so mysql2 ranks first.
+    run_sql mysql3 "$STOP_SQL_THREAD"
+    SLOW_ID=$(run_sql mysql3 "SELECT @@server_id")
+    BACKLOG="SET SESSION binlog_format=STATEMENT; CREATE TABLE IF NOT EXISTS orch_relay_test.slow (id INT PRIMARY KEY, v INT); REPLACE INTO orch_relay_test.slow VALUES (1, 0);"
+    for i in $(seq 1 25); do
+        BACKLOG="$BACKLOG UPDATE orch_relay_test.slow SET v=v+1+IF(@@server_id=$SLOW_ID, SLEEP(1), 0) WHERE id=1;"
+    done
+    run_sql mysql1 "$BACKLOG INSERT INTO orch_relay_test.t VALUES (20, 'end_of_backlog');"
+    wait_until 30 has_row mysql2 20 || fail "mysql2 never applied id=20"
+    run_sql mysql2 "$STOP_IO_THREAD"
+    run_sql mysql1 "INSERT INTO orch_relay_test.t VALUES (21, 'only_on_mysql3')"
+    if wait_until 30 received_all_of_mysql1 mysql3 && ! received_all_of_mysql1 mysql2 && ! has_row mysql3 20; then
+        pass "Only mysql3 received id=21, and it is 25 seconds behind"
+    else
+        fail "Test 4 is not set up as intended"
+        summary
+    fi
+
+    $COMPOSE stop mysql1
+    if wait_until 150 recovery_finished; then
+        [ "$(recovery_field successor)" = "mysql3" ] && pass "mysql3 is promoted" ||
+            fail "successful=$(recovery_field successful) successor=$(recovery_field successor)" "$(recovery_field errors)"
+        has_row mysql3 21 && pass "The new master has id=21" || fail "The new master lacks id=21"
+        wait_until 30 has_row mysql2 21 && pass "mysql2 fetched id=21 from the new master" || fail "mysql2 never got id=21"
+    else
+        fail "No finished recovery within 150s"
+    fi
+fi
+
 # Best-effort restore so a mid-suite run does not poison later tests.
+curl -s --max-time 10 "$ORC_URL/api/reload-configuration" >/dev/null 2>&1 || true
 echo "--- Cleanup: restart mysql1 (best-effort) ---"
 $COMPOSE start mysql1 >/dev/null 2>&1 || true
 
 # ----------------------------------------------------------------
 # Issue #151: with both threads stopped, MariaDB deletes the relay log on the next START SLAVE
 if [ "$IS_MARIADB" != "true" ]; then
-    skip "Test 3 is about MariaDB GTID"
+    skip "Test 5 is about MariaDB GTID"
 else
     echo ""
-    echo "--- Test 3: A failover keeps what replicas received, when they are far behind (issue #151) ---"
+    echo "--- Test 5: A failover keeps what replicas received, when they are far behind (issue #151) ---"
 
     relay_query() {
         $COMPOSE exec -T "$1" mysql -uroot -ptestpass -Nse "$2" 2>/dev/null | tr -d '[:space:]'

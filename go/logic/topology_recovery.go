@@ -652,7 +652,7 @@ func recoverDeadMaster(topologyRecovery *TopologyRecovery, candidateInstanceKey 
 			}
 			// startReplicationOnCandidate=false: do not restart replication toward the dead master.
 			// Relay logs are drained during GetCandidateReplica / DrainRelayLogs.
-			lostReplicas, _, cannotReplicateReplicas, promotedReplica, err = inst.RegroupReplicasGTIDWithValidation(failedInstanceKey, true, false, nil, &topologyRecovery.PostponedFunctionsContainer, promotedReplicaIsIdeal, validateCandidate)
+			lostReplicas, _, cannotReplicateReplicas, promotedReplica, err = inst.RegroupReplicasGTIDWithValidation(failedInstanceKey, true, false, nil, &topologyRecovery.PostponedFunctionsContainer, promotedReplicaIsIdeal, config.Config.FailMasterPromotionIfTransactionsMissing, validateCandidate)
 		}
 	case MasterRecoveryPseudoGTID:
 		{

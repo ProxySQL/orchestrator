@@ -42,6 +42,7 @@ Different environments require different actions taken on recovery/promotion
   "FailMasterPromotionOnLagMinutes": 0,
   "FailMasterPromotionIfSQLThreadNotUpToDate": true,
   "DelayMasterPromotionIfSQLThreadNotUpToDate": false,
+  "FailMasterPromotionIfTransactionsMissing": true,
   "MasterFailoverLostInstancesDowntimeMinutes": 10,
   "DetachLostReplicasAfterMasterFailover": true,
   "MasterFailoverDetachReplicaMasterHost": false,
@@ -58,6 +59,7 @@ Different environments require different actions taken on recovery/promotion
 - `FailMasterPromotionIfSQLThreadNotUpToDate`: if all replicas were lagging at time of failure, even the most up-to-date, promoted replica may yet have unapplied relay logs. Issuing `reset slave all` on such a server will lose the relay log data. Your choice.
 - `DelayMasterPromotionIfSQLThreadNotUpToDate`: if all replicas were lagging at time of failure, even the most up-to-date, promoted replica may yet have unapplied relay logs. When `true`, 'orchestrator' will wait for the SQL thread to catch up before promoting a new master.
   `FailMasterPromotionIfSQLThreadNotUpToDate` and `DelayMasterPromotionIfSQLThreadNotUpToDate` are mutually exclusive.
+- `FailMasterPromotionIfTransactionsMissing`: defaults `true`. With Oracle GTID, `orchestrator` does not replace a dead master with a replica that lacks a transaction which another reachable replica received. It tries the next replica. If none has everything in time, it promotes nobody, moves no replica, and the recovery's errors say what is missing where. That includes the case where only a `must_not` replica has everything. An operator then has to decide. Set to `false` if you prefer availability: `orchestrator` then promotes the best replica that applied its own relay log, and such a transaction may be lost. Applying what a replica received can take 30 seconds or more per replica. Keep `RecoveryPeriodBlockSeconds` well above that: it counts from the start of a recovery, and when it has passed, another recovery of the same master can start while the first is still running.
 - `DetachLostReplicasAfterMasterFailover`: some replicas may get lost during recovery. When `true`, `orchestrator` will forcibly break their replication via `detach-replica` command to make sure no one assumes they're at all functional.
 - `MasterFailoverDetachReplicaMasterHost` : when `true`, `orchestrator` will issue a `detach-replica-master-host` on promoted master (this makes sure the new master will not attempt to replicate old master if that comes back to life). Default: `false`. Meaningless if `ApplyMySQLPromotionAfterMasterFailover` is `true`. `MasterFailoverDetachSlaveMasterHost` is an alias to this.
 - `MasterFailoverLostInstancesDowntimeMinutes`: number of minutes to downtime any server that was lost after a master failover (including failed master & lost replicas). Set to 0 to disable. Default: 0.

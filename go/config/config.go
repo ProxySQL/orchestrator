@@ -249,6 +249,7 @@ type Configuration struct {
 	MasterFailoverDetachReplicaMasterHost      bool     // Should orchestrator issue a detach-replica-master-host on newly promoted master (this makes sure the new master will not attempt to replicate old master if that comes back to life). Defaults 'false'. Meaningless if ApplyMySQLPromotionAfterMasterFailover is 'true'.
 	FailMasterPromotionOnLagMinutes            uint     // when > 0, fail a master promotion if the candidate replica is lagging >= configured number of minutes.
 	FailMasterPromotionIfSQLThreadNotUpToDate  bool     // when true, and a master failover takes place, if candidate master has not consumed all relay logs, promotion is aborted with error
+	FailMasterPromotionIfTransactionsMissing   bool     // when true, a dead master is not replaced with a replica that lacks a transaction which another reachable replica received (Oracle GTID only)
 	DelayMasterPromotionIfSQLThreadNotUpToDate bool     // when true, and a master failover takes place, if candidate master has not consumed all relay logs, delay promotion until the sql thread has caught up
 	PostponeSlaveRecoveryOnLagMinutes          uint     // Synonym to PostponeReplicaRecoveryOnLagMinutes
 	PostponeReplicaRecoveryOnLagMinutes        uint     // On crash recovery, replicas that are lagging more than given minutes are only resurrected late in the recovery process, after master/IM has been elected and processes executed. Value of 0 disables this feature
@@ -449,6 +450,7 @@ func newConfiguration() *Configuration {
 		MasterFailoverDetachSlaveMasterHost:        false,
 		FailMasterPromotionOnLagMinutes:            0,
 		FailMasterPromotionIfSQLThreadNotUpToDate:  false,
+		FailMasterPromotionIfTransactionsMissing:   true,
 		DelayMasterPromotionIfSQLThreadNotUpToDate: false,
 		PostponeSlaveRecoveryOnLagMinutes:          0,
 		OSCIgnoreHostnameFilters:                   []string{},
