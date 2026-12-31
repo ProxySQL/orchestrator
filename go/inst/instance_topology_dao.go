@@ -270,9 +270,147 @@ func RestartReplicationQuick(instance *Instance, instanceKey *InstanceKey) error
 	return nil
 }
 
+// readMariaDBReceived returns the last transactions that a MariaDB replica received (Gtid_IO_Pos), or an error if that is
+// unknown. It is after a restart, until replication starts, although the relay log can still hold transactions.
+func readMariaDBReceived(instance *Instance, instanceKey *InstanceKey) (received string, err error) {
+	db, err := db.OpenTopology(instanceKey.Hostname, instanceKey.Port)
+	if err != nil {
+		return "", err
+	}
+	err = sqlutils.QueryRowsMap(db, instance.QSP.show_slave_status(), func(m sqlutils.RowMap) error {
+		if _, found := m["Gtid_IO_Pos"]; found {
+			received = m.GetString("Gtid_IO_Pos")
+		}
+		return nil
+	})
+	if err == nil && received == "" {
+		err = fmt.Errorf("%+v: cannot tell what it received: no Gtid_IO_Pos", *instanceKey)
+	}
+	return received, err
+}
+
+// checkMariaDBApplied returns an error if a MariaDB server did not apply all transactions up to received, a value of
+// Gtid_IO_Pos, or if that is unknown.
+func checkMariaDBApplied(instanceKey *InstanceKey, received string) error {
+	var slavePos, binlogState string
+	if err := ScanInstanceRow(instanceKey, "select @@global.gtid_slave_pos, @@global.gtid_binlog_state", &slavePos, &binlogState); err != nil {
+		return err
+	}
+	unapplied, err := unappliedMariaDBGTIDs(received, slavePos, binlogState)
+	if err != nil {
+		return fmt.Errorf("%+v: %+v", *instanceKey, err)
+	}
+	if len(unapplied) > 0 {
+		return fmt.Errorf("%+v did not apply all received transactions up to %+v; gtid_slave_pos: %q, gtid_binlog_state: %q", *instanceKey, unapplied, slavePos, binlogState)
+	}
+	return nil
+}
+
+// checkMariaDBAppliedAllReceived returns an error if a MariaDB replica that uses GTID has received transactions that it did
+// not apply yet, or if that is unknown. Unlike the binlog coordinates, this ignores an incomplete transaction at the end of
+// the relay log, which remains when the master dies while it sends one.
+func checkMariaDBAppliedAllReceived(instance *Instance, instanceKey *InstanceKey) error {
+	received, err := readMariaDBReceived(instance, instanceKey)
+	if err != nil {
+		return err
+	}
+	return checkMariaDBApplied(instanceKey, received)
+}
+
+// waitForMariaDBSQLThread waits until a MariaDB replica that uses GTID applied all it received. If the master is alive and
+// busy, there is always something left to apply. So it is enough if a running SQL thread applied all that was there at the
+// previous check. It does not wait for a replica that is delayed on purpose.
+func waitForMariaDBSQLThread(instanceKey *InstanceKey, timeout time.Duration) error {
+	if timeout == 0 {
+		timeout = 24 * time.Hour
+	}
+	deadline := time.Now().Add(timeout)
+	previouslyReceived := ""
+	for {
+		instance, err := RetryInstanceFunction(func() (*Instance, error) {
+			return ReadTopologyInstance(instanceKey)
+		})
+		if err != nil {
+			return err
+		}
+		if instance.SQLThreadUpToDate() {
+			return nil
+		}
+		received, err := readMariaDBReceived(instance, instanceKey)
+		if err == nil {
+			if err = checkMariaDBApplied(instanceKey, received); err == nil {
+				return nil
+			}
+			if previouslyReceived != "" && !instance.ReplicationSQLThreadState.IsStopped() && checkMariaDBApplied(instanceKey, previouslyReceived) == nil {
+				return nil
+			}
+			previouslyReceived = received
+		}
+		if instance.SQLDelay != 0 || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(retryInterval)
+	}
+}
+
+// drainMariaDBGTIDRelayLogs is DrainRelayLogs for a MariaDB replica that uses GTID. When both threads of such a replica are
+// stopped, starting either one deletes the relay log. With the master dead, that can be the last copy of a transaction.
+// So this stops both threads only after the replica applied all it received. Otherwise it returns an error, and leaves the
+// SQL thread as it is: if it is running, it can still catch up.
+func drainMariaDBGTIDRelayLogs(instance *Instance, instanceKey *InstanceKey, timeout time.Duration) (*Instance, error) {
+	if instance.ReplicationThreadsStopped() {
+		if instance.SQLThreadUpToDate() {
+			return instance, nil
+		}
+		if err := checkMariaDBAppliedAllReceived(instance, instanceKey); err != nil {
+			return instance, log.Errorf("DrainRelayLogs: not starting replication, because that deletes the relay log: %+v", err)
+		}
+	} else {
+		if instance.ReplicationSQLThreadState.IsStopped() {
+			if _, err := ExecInstance(instanceKey, instance.QSP.start_slave_sql_thread()); err != nil {
+				return instance, log.Errorf("%+v: DrainRelayLogs: start sql thread failed: %+v", *instanceKey, err)
+			}
+		}
+		// The IO thread goes on until then. If the SQL thread fails, a running IO thread is what keeps the relay log: an
+		// operator can start the SQL thread again.
+		if err := waitForMariaDBSQLThread(instanceKey, timeout); err != nil {
+			return instance, log.Errorf("DrainRelayLogs: not stopping replication, because the next start deletes the relay log: %+v", err)
+		}
+		// Now nothing more can arrive, and the SQL thread can apply the last few transactions
+		if _, err := ExecInstance(instanceKey, instance.QSP.stop_slave_io_thread()); err != nil {
+			return instance, log.Errore(err)
+		}
+		if err := waitForMariaDBSQLThread(instanceKey, timeout); err != nil {
+			return instance, log.Errorf("DrainRelayLogs: not stopping the SQL thread, because the next start deletes the relay log: %+v", err)
+		}
+		if _, err := ExecInstance(instanceKey, instance.QSP.stop_slave()); err != nil {
+			return instance, log.Errore(err)
+		}
+		instance, err := ReadTopologyInstance(instanceKey)
+		if err != nil || instance.SQLThreadUpToDate() {
+			return instance, err
+		}
+		if err := checkMariaDBAppliedAllReceived(instance, instanceKey); err != nil {
+			return instance, log.Errorf("DrainRelayLogs: not starting replication again, because that deletes the relay log: %+v", err)
+		}
+	}
+	// All that is left is an incomplete transaction. Starting the SQL thread deletes it.
+	if _, err := ExecInstance(instanceKey, instance.QSP.start_slave_sql_thread()); err != nil {
+		return instance, log.Errorf("%+v: DrainRelayLogs: start sql thread failed: %+v", *instanceKey, err)
+	}
+	if _, err := ExecInstance(instanceKey, instance.QSP.stop_slave()); err != nil {
+		return instance, log.Errore(err)
+	}
+	instance, err := ReadTopologyInstance(instanceKey)
+	if err == nil && !instance.SQLThreadUpToDate() {
+		err = log.Errorf("%+v: DrainRelayLogs: SQL thread still not up to date after deleting an incomplete transaction", *instanceKey)
+	}
+	return instance, err
+}
+
 // DrainRelayLogs starts the SQL thread only (does not stop/start the IO thread), waits until
 // SQL has consumed all relay log entries, then stops replication on both threads.
-// Safe for MariaDB GTID: stopping/starting the IO thread can drop relay logs; this path avoids that.
+// A MariaDB replica that uses GTID can lose its relay log that way: see drainMariaDBGTIDRelayLogs.
 func DrainRelayLogs(instanceKey *InstanceKey, timeout time.Duration) (*Instance, error) {
 	instance, err := ReadTopologyInstance(instanceKey)
 	if err != nil {
@@ -281,6 +419,10 @@ func DrainRelayLogs(instanceKey *InstanceKey, timeout time.Duration) (*Instance,
 
 	if !instance.ReplicationThreadsExist() {
 		return instance, fmt.Errorf("instance is not a replica: %+v", instanceKey)
+	}
+
+	if instance.IsMariaDB() && instance.UsingMariaDBGTID {
+		return drainMariaDBGTIDRelayLogs(instance, instanceKey, timeout)
 	}
 
 	if instance.SQLThreadUpToDate() {
@@ -451,6 +593,12 @@ func StopReplicas(replicas [](*Instance), stopReplicationMethod StopReplicationM
 						// MariaDB GTID may drop relay logs on IO thread restart; drain via SQL thread only.
 						if _, err := DrainRelayLogs(&replica.Key, timeout); err != nil {
 							_ = log.Errorf("DrainRelayLogs failed on %+v: %+v", replica.Key, err)
+							current, readErr := ReadTopologyInstance(&replica.Key)
+							if readErr != nil || current == nil || current.UsingMariaDBGTID {
+								// Do not stop it: with both threads stopped, the next start deletes the relay log.
+								replica = current
+								return
+							}
 						}
 					} else {
 						_, _ = StopReplicationNicely(&replica.Key, timeout)

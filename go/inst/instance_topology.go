@@ -2301,7 +2301,10 @@ func chooseDrainedCandidateReplica(
 			}
 			break
 		}
-		if chooseErr != nil && received == nil {
+		// A replica that cannot supply others comes with an error, but recovery can promote it. The next step for a MariaDB
+		// replica can delete its relay log, so it has to be drained too.
+		drainAnyway := candidateReplica.IsMariaDB() && candidateReplica.UsingMariaDBGTID
+		if chooseErr != nil && received == nil && !drainAnyway {
 			return candidateReplica, aheadReplicas, nil, nil, nil, chooseErr
 		}
 		remaining = RemoveInstance(remaining, &candidateReplica.Key)

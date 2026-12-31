@@ -551,4 +551,159 @@ curl -s --max-time 10 "$ORC_URL/api/reload-configuration" >/dev/null 2>&1 || tru
 echo "--- Cleanup: restart mysql1 (best-effort) ---"
 $COMPOSE start mysql1 >/dev/null 2>&1 || true
 
+# ----------------------------------------------------------------
+# Issue #151: with both threads stopped, MariaDB deletes the relay log on the next START SLAVE
+if [ "$IS_MARIADB" != "true" ]; then
+    skip "Test 5 is about MariaDB GTID"
+else
+    echo ""
+    echo "--- Test 5: A failover keeps what replicas received, when they are far behind (issue #151) ---"
+
+    relay_query() {
+        $COMPOSE exec -T "$1" mysql -uroot -ptestpass -Nse "$2" 2>/dev/null | tr -d '[:space:]'
+    }
+    master_of() {
+        $COMPOSE exec -T "$1" mysql -uroot -ptestpass --vertical -e "SHOW SLAVE STATUS" 2>/dev/null | awk -F': *' '/Master_Host:/{print $2; exit}' | tr -d '[:space:]'
+    }
+
+    # setup-replication.sh does not manage to stop a running MariaDB replica, and then cannot re-point it: its first
+    # statement sets super_read_only, which MariaDB does not have
+    for r in mysql2 mysql3; do relay_query "$r" "STOP SLAVE"; done
+    ensure_flat_topology
+    for r in mysql2 mysql3; do
+        if [ "$(master_of "$r")" != "mysql1" ]; then
+            fail "$r replicates from '$(master_of "$r")', expected mysql1"
+            summary
+        fi
+    done
+
+    # This recovery takes longer than the 10 seconds after which the shared config allows another one of the same master,
+    # and two at once promote different replicas
+    $COMPOSE exec -T orchestrator sh -c "echo '{\"RecoveryPeriodBlockSeconds\": 600}' > /tmp/long-block.conf.json"
+    curl -s --max-time 10 "$ORC_URL/api/reload-configuration?config=/tmp/long-block.conf.json" | grep -q '"Code":"OK"' ||
+        fail "Cannot raise RecoveryPeriodBlockSeconds"
+
+    # Test 2 left mysql1 in downtime, and with that no failover starts
+    curl -s --max-time 10 "$ORC_URL/api/ack-all-recoveries?comment=functional-test" >/dev/null 2>&1
+    for r in mysql1 mysql2 mysql3; do
+        curl -s --max-time 10 "$ORC_URL/api/end-downtime/$r/3306" >/dev/null 2>&1
+    done
+    SEEN=""
+    for i in $(seq 1 60); do
+        SEEN=$(curl -s --max-time 10 "$ORC_URL/api/instance-replicas/mysql1/3306" 2>/dev/null | python3 -c "import json, sys; print(len(json.load(sys.stdin)))" 2>/dev/null)
+        [ "$SEEN" = "2" ] && break
+        sleep 1
+    done
+    if [ "$SEEN" != "2" ]; then
+        fail "orchestrator sees ${SEEN:-no} replicas below mysql1, expected 2"
+        summary
+    fi
+
+    # MariaDB 12 answers OFF or ON, older versions 0 or 1
+    read_only_of() {
+        relay_query "$1" "SELECT @@global.read_only" | sed 's/^OFF$/0/; s/^ON$/1/'
+    }
+
+    last_recovery_id() {
+        curl -s --max-time 10 "$ORC_URL/api/v2/recoveries" 2>/dev/null | python3 -c "
+import json, sys
+print(max([r.get('Id', 0) for r in json.load(sys.stdin).get('data') or []] or [0]))" 2>/dev/null || echo 0
+    }
+
+    ROWS=20
+    $COMPOSE exec -T mysql1 mysql -uroot -ptestpass -e "
+        CREATE DATABASE IF NOT EXISTS orch_relay_test;
+        DROP TABLE IF EXISTS orch_relay_test.behind;
+        CREATE TABLE orch_relay_test.behind (id INT PRIMARY KEY);" 2>/dev/null
+    for r in mysql2 mysql3; do
+        for i in $(seq 1 45); do
+            [ "$(relay_query "$r" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='orch_relay_test' AND table_name='behind'")" = "1" ] && break
+            sleep 1
+        done
+    done
+
+    # A table lock holds up the SQL threads for longer than InstanceBulkOperationsWaitTimeoutSeconds (10 seconds), and
+    # ends well before orchestrator gives up on the first replica (10 + 30 seconds)
+    for r in mysql2 mysql3; do
+        $COMPOSE exec -T "$r" mysql -uroot -ptestpass -e "LOCK TABLES orch_relay_test.behind WRITE; SELECT SLEEP(30);" >/dev/null 2>&1 &
+    done
+    sleep 2
+    for i in $(seq 1 $ROWS); do echo "INSERT INTO orch_relay_test.behind VALUES ($i);"; done | \
+        $COMPOSE exec -T mysql1 mysql -uroot -ptestpass 2>/dev/null
+    MASTER_POS=$(relay_query mysql1 "SELECT @@gtid_binlog_pos")
+    for r in mysql2 mysql3; do
+        IO_POS=""
+        for i in $(seq 1 15); do
+            IO_POS=$($COMPOSE exec -T "$r" mysql -uroot -ptestpass --vertical -e "SHOW SLAVE STATUS" 2>/dev/null | awk -F': *' '/Gtid_IO_Pos:/{print $2; exit}' | tr -d '[:space:]')
+            [ "$IO_POS" = "$MASTER_POS" ] && break
+            sleep 0.5
+        done
+        if [ -n "$MASTER_POS" ] && [ "$IO_POS" = "$MASTER_POS" ]; then
+            pass "$r received everything ($IO_POS)"
+        else
+            fail "$r received $IO_POS, expected $MASTER_POS"
+            summary
+        fi
+    done
+
+    PREVIOUS_ID=$(last_recovery_id)
+    echo "Stopping mysql1 (master) to force failover..."
+    $COMPOSE stop -t 2 mysql1
+    # Without this, the test would also pass if a lock was never taken, or already ended. Checked after the stop: a
+    # replica that is still behind now is held up, not just slow, because it applies this few transactions at once
+    for r in mysql2 mysql3; do
+        APPLIED=$(relay_query "$r" "SELECT @@global.gtid_slave_pos")
+        if [ -n "$APPLIED" ] && [ "${APPLIED##*-}" -lt "${MASTER_POS##*-}" ]; then
+            pass "$r applied only up to $APPLIED: its SQL thread is held up"
+        else
+            fail "$r applied up to '$APPLIED', expected less than $MASTER_POS: the lock does not hold up its SQL thread"
+            summary
+        fi
+    done
+
+    SUCCESSOR=""
+    for i in $(seq 1 150); do
+        SUCCESSOR=$(curl -s --max-time 10 "$ORC_URL/api/v2/recoveries" 2>/dev/null | PREVIOUS_ID="$PREVIOUS_ID" python3 -c "
+import json, os, sys
+for r in json.load(sys.stdin).get('data') or []:
+    if r.get('Id', 0) > int(os.environ['PREVIOUS_ID']) and r.get('IsSuccessful'):
+        print(r.get('SuccessorKey', {}).get('Hostname', ''))
+        break" 2>/dev/null || true)
+        [ -n "$SUCCESSOR" ] && break
+        sleep 1
+    done
+    wait
+    if [ -n "$SUCCESSOR" ]; then
+        pass "Failover recovered after ${i}s with successor $SUCCESSOR"
+        COUNT=$(relay_query "$SUCCESSOR" "SELECT COUNT(*) FROM orch_relay_test.behind")
+        if [ "$COUNT" = "$ROWS" ]; then
+            pass "$SUCCESSOR has all $ROWS transactions that the replicas received"
+        else
+            fail "$SUCCESSOR has ${COUNT:-?} of the $ROWS transactions that the replicas received: data loss"
+        fi
+        OTHER=mysql2
+        [ "$SUCCESSOR" = "mysql2" ] && OTHER=mysql3
+        for i in $(seq 1 30); do
+            [ "$(master_of "$OTHER")" = "$SUCCESSOR" ] && [ "$(relay_query "$OTHER" "SELECT COUNT(*) FROM orch_relay_test.behind")" = "$ROWS" ] && break
+            sleep 1
+        done
+        if [ "$(master_of "$OTHER")" = "$SUCCESSOR" ] && [ "$(relay_query "$OTHER" "SELECT COUNT(*) FROM orch_relay_test.behind")" = "$ROWS" ]; then
+            pass "$OTHER replicates from $SUCCESSOR and has all $ROWS transactions"
+        else
+            fail "$OTHER replicates from '$(master_of "$OTHER")' and has $(relay_query "$OTHER" "SELECT COUNT(*) FROM orch_relay_test.behind") of $ROWS transactions"
+        fi
+        if [ "$(read_only_of "$SUCCESSOR")" = "0" ] && [ "$(read_only_of "$OTHER")" = "1" ]; then
+            pass "Only $SUCCESSOR accepts writes"
+        else
+            fail "read_only: $SUCCESSOR=$(read_only_of "$SUCCESSOR"), $OTHER=$(read_only_of "$OTHER"), expected 0 and 1"
+        fi
+    else
+        fail "No successful recovery within 150s"
+    fi
+
+    curl -s --max-time 10 "$ORC_URL/api/reload-configuration" >/dev/null 2>&1 || true
+    echo "--- Cleanup: restart mysql1 (best-effort) ---"
+    $COMPOSE start mysql1 >/dev/null 2>&1 || true
+fi
+
 summary
