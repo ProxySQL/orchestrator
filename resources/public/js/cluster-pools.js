@@ -114,10 +114,10 @@ $(document).ready(function() {
 
   function updateExpandedStatus() {
     if (isExpanded) {
-      $("div.pool-instances-listing").removeClass('hidden');
+      $("div.pool-instances-listing").removeClass('d-none');
       $("#dropdown-context a[data-command=expand-instances]").prepend('<i class="bi bi-check-circle-fill" aria-hidden="true"></i> ');
     } else {
-      $("div.pool-instances-listing").addClass('hidden');
+      $("div.pool-instances-listing").addClass('d-none');
       $("#dropdown-context a[data-command=expand-instances] i.bi").remove();
     }
   }

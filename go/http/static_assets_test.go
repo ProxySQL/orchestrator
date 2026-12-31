@@ -150,6 +150,85 @@ func TestDynamicBootstrapControlsEmitNativeAttributes(t *testing.T) {
 	}
 }
 
+func TestDowntimeCardFillsElementsThatExist(t *testing.T) {
+	chdirToRepoRoot(t)
+
+	source, err := os.ReadFile(filepath.Join("resources", "public", "js", "orchestrator.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout, err := os.ReadFile(filepath.Join("resources", "templates", "layout.tmpl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := strings.Index(string(layout), `border-warning end-downtime"`)
+	if start < 0 {
+		t.Fatal("layout.tmpl has no end-downtime card")
+	}
+	card := string(layout)[start:]
+	card = card[:strings.Index(card, `data-btn="end-downtime"`)]
+
+	selectors := regexp.MustCompile(`\.end-downtime \.([a-z-]+)`).FindAllStringSubmatch(string(source), -1)
+	if len(selectors) != 2 {
+		t.Fatalf("orchestrator.js fills %d elements of the end-downtime card, want 2: who and until when, and why", len(selectors))
+	}
+	for _, selector := range selectors {
+		if !strings.Contains(card, `class="`+selector[1]+`"`) {
+			t.Errorf("orchestrator.js fills .%s, which the end-downtime card doesn't have", selector[1])
+		}
+	}
+}
+
+func TestScriptsHideWithBootstrap5Class(t *testing.T) {
+	chdirToRepoRoot(t)
+
+	// Bootstrap 5 has no .hidden class: it is .d-none.
+	hiddenClass := regexp.MustCompile(`(add|remove|toggle)Class\(["']hidden["']`)
+	for _, path := range ownScripts(t) {
+		source, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if match := hiddenClass.Find(source); match != nil {
+			t.Errorf("%s calls %s), but no stylesheet has a .hidden class", path, match)
+		}
+	}
+}
+
+func TestScriptsPrefixGeneratedLinks(t *testing.T) {
+	chdirToRepoRoot(t)
+
+	// A link written as href="/web/... skips appUrl, and breaks when URLPrefix is set.
+	bareLink := regexp.MustCompile(`href=\\?["']/(web|api)/`)
+	for _, path := range ownScripts(t) {
+		source, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if match := bareLink.Find(source); match != nil {
+			t.Errorf("%s writes a link without appUrl: %s", path, match)
+		}
+	}
+}
+
+func ownScripts(t *testing.T) []string {
+	t.Helper()
+	scripts, err := filepath.Glob(filepath.Join("resources", "public", "js", "*.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := []string{}
+	for _, path := range scripts {
+		if !strings.HasSuffix(path, ".min.js") {
+			own = append(own, path)
+		}
+	}
+	if len(own) == 0 {
+		t.Fatal("no scripts found")
+	}
+	return own
+}
+
 func TestActiveUIUsesBootstrapIcons(t *testing.T) {
 	chdirToRepoRoot(t)
 
