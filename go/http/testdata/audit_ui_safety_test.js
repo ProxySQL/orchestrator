@@ -199,6 +199,50 @@ test("failure detection links encode hostile host and cluster route segments", f
   assert.match(link, /&lt;img/);
 });
 
+// The database reports a missing related record as id 0. The id/0 pages list every record, so a link
+// there makes unrelated records look related.
+const missingIds = [0, "0", null, undefined, ""];
+
+test("a detection without a recovery says so and has no recovery link", function() {
+  const helpers = loadHelpers("audit-failure-detection.js");
+
+  for (const id of missingIds) {
+    const audit = {...detectionFixture(), RelatedRecoveryId: id};
+    const metadata = helpers.buildFailureDetectionMoreInfo(fakeJQuery, audit, [], appUrl, instanceTitle).serialize();
+    assert.match(metadata, /No related recovery/, `recovery id ${id}`);
+    assert.doesNotMatch(metadata, /audit-recovery/, `recovery id ${id}`);
+  }
+});
+
+test("a detection with a recovery links to that recovery", function() {
+  const helpers = loadHelpers("audit-failure-detection.js");
+
+  const audit = {...detectionFixture(), RelatedRecoveryId: 7};
+  const metadata = helpers.buildFailureDetectionMoreInfo(fakeJQuery, audit, [], appUrl, instanceTitle).serialize();
+  assert.match(metadata, /<a href="\/prefix\/web\/audit-recovery\/id\/7">Related recovery<\/a>/);
+  assert.doesNotMatch(metadata, /No related recovery/);
+});
+
+test("a recovery without a detection says so and has no detection link", function() {
+  const helpers = loadHelpers("audit-recovery.js");
+
+  for (const id of missingIds) {
+    const audit = {...recoveryFixture(), LastDetectionId: id};
+    const metadata = helpers.buildRecoveryAuditInfo(fakeJQuery, audit, appUrl, instanceTitle).serialize();
+    assert.match(metadata, /No related detection/, `detection id ${id}`);
+    assert.doesNotMatch(metadata, /audit-failure-detection/, `detection id ${id}`);
+  }
+});
+
+test("a recovery with a detection links to that detection", function() {
+  const helpers = loadHelpers("audit-recovery.js");
+
+  const audit = {...recoveryFixture(), LastDetectionId: 7};
+  const metadata = helpers.buildRecoveryAuditInfo(fakeJQuery, audit, appUrl, instanceTitle).serialize();
+  assert.match(metadata, /<a href="\/prefix\/web\/audit-failure-detection\/id\/7">Related detection<\/a>/);
+  assert.doesNotMatch(metadata, /No related detection/);
+});
+
 test("audit request and pager route helpers encode reserved path characters", function() {
   const recoveryHelpers = loadHelpers("audit-recovery.js");
   const detectionHelpers = loadHelpers("audit-failure-detection.js");

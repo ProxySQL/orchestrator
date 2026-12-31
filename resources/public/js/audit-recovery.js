@@ -43,6 +43,14 @@ function buildRecoveryAcknowledgement(jquery, audit) {
   return container;
 }
 
+// A recovery that no detection led to has detection id 0, and the page for id 0 lists every detection.
+function buildRelatedDetection(jquery, detectionId, appUrlFunction) {
+  if (!detectionId || String(detectionId) === "0") {
+    return jquery("<span/>").text("No related detection");
+  }
+  return buildRecoveryAuditLink(jquery, "Related detection", "/web/audit-failure-detection/id/", detectionId, appUrlFunction);
+}
+
 function buildRecoveryAuditInfo(jquery, audit, appUrlFunction, getInstanceTitleFunction) {
   var container = jquery("<div/>");
   var appendInstanceList = function(label, instanceKeys) {
@@ -71,13 +79,7 @@ function buildRecoveryAuditInfo(jquery, audit, appUrlFunction, getInstanceTitleF
   }
 
   container.append(
-    jquery("<div/>").append(buildRecoveryAuditLink(
-      jquery,
-      "Related detection",
-      "/web/audit-failure-detection/id/",
-      audit.LastDetectionId,
-      appUrlFunction
-    )),
+    jquery("<div/>").append(buildRelatedDetection(jquery, audit.LastDetectionId, appUrlFunction)),
     jquery("<div/>").append(
       jquery("<span/>").text("Processed by "),
       jquery("<code/>").text(audit.ProcessingNodeHostname)
