@@ -70,7 +70,8 @@ $(document).ready(function() {
       $("#pools").append('<div xmlns="http://www.w3.org/1999/xhtml" class="popover instance right" data-pool-name="' + pool.name + '"><div class="arrow"></div><h3 class="popover-title"><div class="pull-left"><span>' + pool.name + '</span></div><div class="pull-right"></div>&nbsp;<br/>&nbsp;</h3><div class="popover-content"></div></div>');
       var popoverElement = $("#pools [data-pool-name='" + pool.name + "'].popover");
 
-      var contentHtml = '' + '<div>Instances: <div class="pull-right"></div><div class="pool-instances-listing"></div></div>';
+      var listingClass = 'pool-instances-listing' + (isExpanded ? '' : ' d-none');
+      var contentHtml = '' + '<div>Instances: <div class="pull-right"></div><div class="' + listingClass + '"></div></div>';
       popoverElement.find(".popover-content").html(contentHtml);
       addInstancesBadge(pool.name, pool.instances.length, "label-primary", "Total instances in pool");
       for (var problemType in poolsProblems[pool.name]) {
