@@ -494,7 +494,7 @@ fi
 
 # Verify recovery is recorded
 RECOVERY_API=$(curl -s --max-time 10 "$ORC_URL/api/v2/recoveries" 2>/dev/null)
-if echo "$RECOVERY_API" | grep -q '"IsSuccessful":true'; then
+if grep -q '"IsSuccessful":true' <<< "$RECOVERY_API"; then
     pass "Recovery audit: /api/v2/recoveries shows successful recovery"
 else
     fail "Recovery audit: no successful recovery in API response"

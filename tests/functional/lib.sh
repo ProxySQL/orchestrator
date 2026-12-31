@@ -42,11 +42,13 @@ test_endpoint() {
 }
 
 # Test that response body contains a string
+# No pipe here: with pipefail, grep -q stops reading at the first match and the
+# killed writer (exit code 141) would make a match look like a miss
 test_body_contains() {
     local NAME="$1" URL="$2" EXPECT="$3"
     local BODY
     BODY=$(curl -s --max-time 10 "$URL" 2>&1)
-    if echo "$BODY" | grep -q "$EXPECT"; then
+    if grep -q "$EXPECT" <<< "$BODY"; then
         pass "$NAME"
     else
         fail "$NAME" "Response does not contain '$EXPECT'"

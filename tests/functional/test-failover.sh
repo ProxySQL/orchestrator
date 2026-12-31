@@ -22,7 +22,7 @@ else
 fi
 
 HG10=$(proxysql_servers 10)
-if echo "$HG10" | grep -q "mysql1"; then
+if grep -q "mysql1" <<< "$HG10"; then
     pass "Pre-flight: ProxySQL HG 10 = mysql1 (writer)"
 else
     fail "Pre-flight: ProxySQL HG 10 does not contain mysql1"
@@ -58,7 +58,7 @@ fi
 
 # Check ProxySQL updated
 HG10=$(proxysql_servers 10)
-if echo "$HG10" | grep -q "mysql2"; then
+if grep -q "mysql2" <<< "$HG10"; then
     pass "ProxySQL HG 10 updated to mysql2 (new writer)"
 else
     fail "ProxySQL HG 10 after takeover: $HG10"
@@ -146,7 +146,7 @@ fi
 # Check ProxySQL updated after hard failover
 sleep 2
 HG10=$(proxysql_servers 10)
-if echo "$HG10" | grep -qE "mysql2|mysql3"; then
+if grep -qE "mysql2|mysql3" <<< "$HG10"; then
     pass "ProxySQL HG 10 updated to new master after hard failover"
 else
     # ProxySQL monitor may shun the old master before our hook runs.
@@ -156,7 +156,7 @@ fi
 
 # Check recovery via API
 RECOVERY_API=$(curl -s --max-time 10 "$ORC_URL/api/v2/recoveries" 2>/dev/null)
-if echo "$RECOVERY_API" | grep -q '"IsSuccessful":true'; then
+if grep -q '"IsSuccessful":true' <<< "$RECOVERY_API"; then
     pass "Recovery audit: /api/v2/recoveries shows successful recovery"
 else
     fail "Recovery audit: no successful recovery in API response"
