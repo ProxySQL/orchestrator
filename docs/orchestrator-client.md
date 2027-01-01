@@ -23,6 +23,14 @@ With `orchestrator-client`, you:
   ```
 - You may set up the environment in `/etc/profile.d/orchestrator-client.sh`. If this file exists, it will be inlined by `orchestrator-client`.
 
+### Installation
+
+This installs the latest `orchestrator-client` package, for the architecture of the machine. See [Installation](install.md) for other versions and supported systems.
+
+```shell
+curl -fsSL https://raw.githubusercontent.com/ProxySQL/orchestrator/master/script/install.sh | sudo bash -s -- orchestrator-client
+```
+
 ### Sample usage
 
 Show currently known clusters (replication topologies):

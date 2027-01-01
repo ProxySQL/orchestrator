@@ -15,34 +15,65 @@ Each release publishes three package variants (as `.deb`, `.rpm`, and `.tar.gz`,
 
 If you are unsure, install `orchestrator`.
 
-#### Extract orchestrator binary and files
+#### Install with one command
 
-- Extract from tarball
+This finds the architecture and the package manager of the machine, downloads the right package of the latest release, checks its SHA-256 checksum and installs it. `jq` is installed too, because the packages depend on it.
 
-  Extract the archive you've downloaded from https://github.com/proxysql/orchestrator/tags
-  For example, let's assume you wish to install `orchestrator` under `/usr/local/orchestrator`:
+```shell
+curl -fsSL https://raw.githubusercontent.com/ProxySQL/orchestrator/master/script/install.sh | sudo bash
+```
 
-      sudo mkdir -p /usr/local
-      sudo cd /usr/local
-      sudo tar xzfv orchestrator-1.0.tar.gz
+That installs `orchestrator`. Name the package to get another one, and add `-v` for a certain version, from 4.31.1 on:
 
-- Install from `RPM`
+```shell
+curl -fsSL https://raw.githubusercontent.com/ProxySQL/orchestrator/master/script/install.sh | sudo bash -s -- orchestrator-client -v 4.32.1
+```
 
-  Installs onto `/usr/local/orchestrator`. Execute:
+- **In CI or an image, use `-v`.** Without it, the version changes on the day of a release.
+- **Run it again to upgrade.** If the version is already there, nothing changes. It goes back to an older version only if you ask for that version with `-v`.
+- **It doesn't write a configuration, or start or restart the service.** It prints those steps after installing `orchestrator`.
+- **To read it first,** download [install.sh](https://github.com/ProxySQL/orchestrator/blob/master/script/install.sh) and run `sudo bash install.sh -h`.
 
-      sudo rpm -i orchestrator-1.0-1.x86_64.rpm
+Exit codes: 0 means installed or already there, 1 failed, and 2 wrong usage or a system that isn't supported.
 
+| System, on `amd64` or `arm64` | `orchestrator` and `orchestrator-cli` | `orchestrator-client` |
+|---|---|---|
+| Debian, Ubuntu and others with `apt-get`, with glibc 2.34 or newer, such as Debian 12 and Ubuntu 22.04 | yes | yes |
+| RHEL, Fedora, Amazon Linux and others with `dnf`, with glibc 2.34 or newer, such as Rocky Linux 9 and Amazon Linux 2023 | yes | yes |
+| The same with an older glibc, such as Ubuntu 20.04, Debian 11 and Rocky Linux 8 | no, the released program doesn't start there | yes |
+| Any other, such as openSUSE and Alpine | no, see below for the tarball | no |
 
-- Install from `DEB`
+`getconf GNU_LIBC_VERSION` shows your glibc version. The script stops before it changes anything if the package can't run.
 
-  Installs onto `/usr/local/orchestrator`. Execute:
+#### Install by hand
 
-      sudo dpkg -i orchestrator_1.0_amd64.deb
+Take the files from the [releases page](https://github.com/ProxySQL/orchestrator/releases). `amd64` is called `x86_64` in the name of an `.rpm`, and `arm64` is `aarch64`. The program needs glibc 2.34 or newer here too.
 
-- Install from repository
+- From `DEB`. Use `apt-get`, not `dpkg -i`, because `apt-get` also installs `jq`:
 
-  `orchestrator` packages can be found in https://packagecloud.io/github/orchestrator
+      sudo apt-get install ./orchestrator_4.32.1_amd64.deb
 
+- From `RPM`:
+
+      sudo dnf install ./orchestrator-4.32.1-1.x86_64.rpm
+
+- From the tarball, which holds the same files as the `orchestrator` package. It needs `jq` too. Keep the two options, so `tar` leaves existing folders as they are:
+
+      sudo tar -xzf orchestrator-4.32.1-linux-amd64.tar.gz -C / --no-same-owner --no-overwrite-dir
+
+The `orchestrator` package installs onto `/usr/local/orchestrator`.
+
+#### Check the signature
+
+The checksum finds a damaged download. To also check who made the release, verify the signature on the list of checksums, in the folder with your package. The key's fingerprint has to be `653F85BB38256DF8A96206C3E8CA2E8D8217C97E`:
+
+```shell
+curl -fsSLO https://github.com/ProxySQL/orchestrator/releases/download/v4.32.1/SHA256SUMS
+curl -fsSLO https://github.com/ProxySQL/orchestrator/releases/download/v4.32.1/SHA256SUMS.asc
+curl -fsSL https://repo.proxysql.com/ProxySQL/proxysql-3.0.x/repo_pub_key | gpg --import
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
 
 #### Setup backend MySQL server
 
