@@ -32,6 +32,7 @@ type fakeMariaDBReplica struct {
 	arrivesPerRead        int  // transactions that arrive each time the status is read, while the IO thread is connected
 	restarted             bool // the server restarted without starting replication: it no longer knows its Gtid_IO_Pos
 	noBinlog              bool
+	unreachable           bool
 
 	deleted    int // received transactions that were deleted before they were applied
 	statements []string
@@ -92,6 +93,9 @@ func (fake *fakeMariaDBReplica) serve(conn net.Conn) {
 	greeting = append(greeting, 0x00, 0x82, 33, 2, 0, 0x08, 0x00, 21)
 	greeting = append(greeting, make([]byte, 10)...)
 	greeting = append(greeting, "123456789012\x00mysql_native_password\x00"...)
+	if fake.isUnreachable() {
+		return
+	}
 	send(greeting)
 	if _, err := receive(); err != nil {
 		return
@@ -99,7 +103,7 @@ func (fake *fakeMariaDBReplica) serve(conn net.Conn) {
 	send(ok)
 	for {
 		command, err := receive()
-		if err != nil || len(command) == 0 || command[0] == 1 {
+		if err != nil || len(command) == 0 || command[0] == 1 || fake.isUnreachable() {
 			return
 		}
 		if command[0] != 3 {
@@ -131,6 +135,12 @@ func (fake *fakeMariaDBReplica) serve(conn net.Conn) {
 		}
 		send(eof)
 	}
+}
+
+func (fake *fakeMariaDBReplica) isUnreachable() bool {
+	fake.Lock()
+	defer fake.Unlock()
+	return fake.unreachable
 }
 
 // query returns nil columns for a statement without a result set
@@ -166,7 +176,7 @@ func (fake *fakeMariaDBReplica) query(query string) (columns []string, rows [][]
 		logBin = "0"
 	}
 	lower := strings.ToLower(strings.TrimSpace(query))
-	if strings.HasPrefix(lower, "start ") || strings.HasPrefix(lower, "stop ") {
+	if strings.HasPrefix(lower, "start ") || strings.HasPrefix(lower, "stop ") || strings.HasPrefix(lower, "change master ") {
 		fake.statements = append(fake.statements, lower)
 	}
 	switch {
@@ -176,11 +186,17 @@ func (fake *fakeMariaDBReplica) query(query string) (columns []string, rows [][]
 	case lower == "start slave sql_thread":
 		start()
 		fake.sqlRunning = "Yes"
+	case lower == "start slave io_thread":
+		start()
+		fake.ioRunning = "Yes"
 	case lower == "stop slave":
 		stopIO()
 		fake.sqlRunning = "No"
 	case lower == "stop slave io_thread":
 		stopIO()
+	case strings.HasPrefix(lower, "change master "):
+		fake.deleted += fake.received - fake.applied
+		fake.received, fake.incomplete = fake.applied, false
 	case lower == "show slave status":
 		for i := 0; i < fake.appliedPerRead && fake.sqlRunning == "Yes" && fake.applied < fake.received; i++ {
 			if fake.applied+1 == fake.failsAt {
@@ -239,11 +255,21 @@ func setupRelayLogDrainTest(t *testing.T) {
 	config.Config.BackendDB = "sqlite"
 	config.Config.SQLite3DataFile = filepath.Join(t.TempDir(), "orchestrator.sqlite3")
 	config.Config.MySQLTopologyUser = "orchestrator"
-	t.Cleanup(func() { *config.Config = original })
+	originalNoop, noop := config.RuntimeCLIFlags.Noop, false
+	config.RuntimeCLIFlags.Noop = &noop
+	originalSkip, skip := config.RuntimeCLIFlags.SkipUnresolve, false
+	config.RuntimeCLIFlags.SkipUnresolve = &skip
+	t.Cleanup(func() {
+		*config.Config, config.RuntimeCLIFlags.Noop, config.RuntimeCLIFlags.SkipUnresolve = original, originalNoop, originalSkip
+	})
 	if _, err := db.OpenOrchestrator(); err != nil {
 		t.Fatal(err)
 	}
 	InitializeInstanceDaoCaches()
+	// Otherwise they are resolved in the background, which can still be running when the configuration is restored
+	for _, hostname := range []string{"127.0.0.1", "127.0.0.2"} {
+		getHostnameResolvesLightweightCache().Set(hostname, hostname, 0)
+	}
 }
 
 // recoverFrom stops and then drains a replica, as the recovery of a dead master does with the replica it wants to promote
@@ -482,4 +508,195 @@ func TestMariaDBReplicaWithoutGTIDIsStopped(t *testing.T) {
 	instance := newFakeMariaDBReplica(t, replica)
 	StopReplicas([]*Instance{instance}, StopReplicationNice, time.Second)
 	replica.expect(t, "No", "No", replica.applied, 0)
+}
+
+// A replica that was skipped must be reported, also when the others are moved in the background
+func TestSkippedReplicaIsLost(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	for _, postponed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("postponed=%t", postponed), func(t *testing.T) {
+			// Both threads of the first one are stopped, so it cannot be drained. It executed more, so it is tried first.
+			skipped := &fakeMariaDBReplica{ioRunning: "No", sqlRunning: "No", usingGTID: "Slave_Pos", received: 30, applied: 25}
+			chosen := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 20, applied: 20}
+			skippedKey, chosenKey := newFakeMariaDBReplica(t, skipped).Key, newFakeMariaDBReplica(t, chosen).Key
+			for _, key := range []InstanceKey{skippedKey, chosenKey} {
+				if _, err := ReadTopologyInstance(&key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer func() {
+				_ = ForgetInstance(&skippedKey)
+				_ = ForgetInstance(&chosenKey)
+			}()
+			postponedFunctions := NewPostponedFunctionsContainer()
+			lost, moved, cannotReplicate, candidate, err := RegroupReplicasGTIDWithValidation(&InstanceKey{Hostname: "127.0.0.2", Port: 3306}, true, false, nil,
+				postponedFunctions, func(*Instance, bool) bool { return postponed }, false, nil)
+			postponedFunctions.Wait()
+			if err != nil || candidate == nil || !candidate.Key.Equals(&chosenKey) {
+				t.Fatalf("expected %+v to be chosen, got %+v, %v", chosenKey, candidate, err)
+			}
+			if len(lost) != 1 || !lost[0].Key.Equals(&skippedKey) || len(moved)+len(cannotReplicate) != 0 {
+				t.Errorf("expected only %+v to be lost, got lost: %+v, moved: %+v, cannot replicate: %+v", skippedKey, lost, moved, cannotReplicate)
+			}
+			skipped.expect(t, "No", "No", 25, 0)
+		})
+	}
+}
+
+// regroupFakes regroups replicas of a dead master. beforeRegroup runs when orchestrator already knows them.
+func regroupFakes(t *testing.T, beforeRegroup func(), fakes ...*fakeMariaDBReplica) (keys []InstanceKey, lost []*Instance, candidate *Instance, err error) {
+	t.Helper()
+	for _, fake := range fakes {
+		key := newFakeMariaDBReplica(t, fake).Key
+		if _, err := ReadTopologyInstance(&key); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ForgetInstance(&key) })
+		keys = append(keys, key)
+	}
+	beforeRegroup()
+	lost, _, _, candidate, err = RegroupReplicasGTIDWithValidation(&InstanceKey{Hostname: "127.0.0.2", Port: 3306}, true, false, nil,
+		NewPostponedFunctionsContainer(), nil, true, nil)
+	return keys, lost, candidate, err
+}
+
+func expectLost(t *testing.T, lost []*Instance, expected ...InstanceKey) {
+	t.Helper()
+	found := NewInstanceKeyMap()
+	found.AddInstances(lost)
+	for _, key := range expected {
+		if !found.HasKey(key) {
+			t.Errorf("expected %+v to be lost, got %+v", key, found.ToCommaDelimitedList())
+		}
+	}
+	if len(lost) != len(expected) {
+		t.Errorf("expected %d lost replicas, got %+v", len(expected), found.ToCommaDelimitedList())
+	}
+}
+
+// A replica without binary logs is promoted if there is no other, but the others cannot be moved below it. They stay below
+// the dead master, so each of them must be reported.
+func TestReplicasAreLostIfTheChosenOneCannotSupplyThem(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	skipped := &fakeMariaDBReplica{ioRunning: "No", sqlRunning: "No", usingGTID: "Slave_Pos", received: 30, applied: 25}
+	chosen := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 20, applied: 20, noBinlog: true}
+	sibling := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 15, applied: 15, noBinlog: true}
+	keys, lost, candidate, err := regroupFakes(t, func() {}, skipped, chosen, sibling)
+	if err == nil || candidate == nil || !candidate.Key.Equals(&keys[1]) {
+		t.Fatalf("expected %+v to be chosen, with an error, got %+v, %v", keys[1], candidate, err)
+	}
+	expectLost(t, lost, keys[0], keys[2])
+	for _, replica := range lost {
+		if replica.LeftBehind != replica.Key.Equals(&keys[0]) {
+			t.Errorf("%+v: LeftBehind is %t", replica.Key, replica.LeftBehind)
+		}
+	}
+	skipped.expect(t, "No", "No", 25, 0)
+}
+
+// It may have the only copy of a transaction, so an operator must know about it
+func TestReplicaThatStopsAnsweringIsLost(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	gone := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 30, applied: 25}
+	chosen := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 20, applied: 20}
+	keys, lost, candidate, err := regroupFakes(t, func() {
+		gone.Lock()
+		defer gone.Unlock()
+		gone.unreachable = true
+	}, gone, chosen)
+	if err != nil || candidate == nil || !candidate.Key.Equals(&keys[1]) {
+		t.Fatalf("expected %+v to be chosen, got %+v, %v", keys[1], candidate, err)
+	}
+	expectLost(t, lost, keys[0])
+	if len(lost) == 1 && !lost[0].LeftBehind {
+		t.Errorf("expected %+v to be marked as left behind", keys[0])
+	}
+}
+
+// Moving a replica deletes its relay log. That is fine for what the new master has, but not for what only this replica received.
+func TestReplicaIsNotMovedIfOnlyItReceivedATransaction(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	for _, tt := range []struct {
+		name     string
+		received int
+		lost     bool
+	}{
+		{"received more than the chosen one", 30, true},
+		{"received the same as the chosen one", 20, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config.Config.InstanceBulkOperationsWaitTimeoutSeconds = 1
+			chosen := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 20, applied: 20}
+			slow := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: tt.received, applied: 10}
+			keys, lost, candidate, err := regroupFakes(t, func() {}, chosen, slow)
+			if err != nil || candidate == nil || !candidate.Key.Equals(&keys[0]) {
+				t.Fatalf("expected %+v to be chosen, got %+v, %v", keys[0], candidate, err)
+			}
+			if tt.lost {
+				expectLost(t, lost, keys[1])
+				slow.expect(t, "Connecting", "Yes", 10, 0)
+			} else {
+				expectLost(t, lost)
+				slow.expect(t, "Connecting", "Yes", 10, 10) // it fetches these again from the new master
+			}
+		})
+	}
+}
+
+// The rest of an incomplete transaction never arrives, so there is nothing to wait for
+func TestLostReplicaWithIncompleteTransactionIsDetached(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	replica := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 20, applied: 20, incomplete: true}
+	instance := newFakeMariaDBReplica(t, replica)
+	if _, err := DetachLostReplicaMasterHost(&instance.Key); err != nil {
+		t.Errorf("expected the replica to be detached, got %v", err)
+	}
+	if statements := strings.Join(replica.statements, "; "); !strings.Contains(statements, "change master to master_host='//127.0.0.2'") {
+		t.Errorf("expected the replica to be detached, got: %s", statements)
+	}
+}
+
+// Detaching a replica deletes its relay log
+func TestLostReplicaIsDetachedOnlyIfItAppliedEverything(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	behind := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 20, applied: 5}
+	instance := newFakeMariaDBReplica(t, behind)
+	if _, err := DetachLostReplicaMasterHost(&instance.Key); err == nil {
+		t.Errorf("expected an error: the replica did not apply all it received")
+	}
+	behind.expect(t, "Connecting", "Yes", 5, 0)
+
+	upToDate := &fakeMariaDBReplica{ioRunning: "Connecting", sqlRunning: "Yes", usingGTID: "Slave_Pos", received: 20, applied: 20}
+	instance = newFakeMariaDBReplica(t, upToDate)
+	if _, err := DetachLostReplicaMasterHost(&instance.Key); err != nil {
+		t.Errorf("expected the replica to be detached, got %v", err)
+	}
+	if statements := strings.Join(upToDate.statements, "; "); !strings.Contains(statements, "change master to master_host='//127.0.0.2'") {
+		t.Errorf("expected the replica to be detached, got: %s", statements)
+	}
+}
+
+// If the old master is back, a transaction can arrive after the check that the replica applied everything
+func TestLostReplicaKeepsATransactionThatArrivesDuringDetach(t *testing.T) {
+	setupRelayLogDrainTest(t)
+	for _, tt := range []struct {
+		name, usingGTID, sqlRunning, ioAfter string
+	}{
+		{"MariaDB GTID", "Slave_Pos", "Yes", "Yes"},
+		{"without GTID", "No", "Yes", "Yes"},
+		// With both threads stopped, starting one of them would delete the relay log
+		{"MariaDB GTID, SQL thread stopped", "Slave_Pos", "No", "No"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replica := &fakeMariaDBReplica{ioRunning: "Yes", sqlRunning: tt.sqlRunning, usingGTID: tt.usingGTID, received: 20, applied: 20, arrivesAtStop: 1}
+			instance := newFakeMariaDBReplica(t, replica)
+			if _, err := DetachLostReplicaMasterHost(&instance.Key); err == nil {
+				t.Errorf("expected an error: the replica did not apply the transaction that arrived last")
+			}
+			replica.expect(t, tt.ioAfter, tt.sqlRunning, 20, 0)
+			if statements := strings.Join(replica.statements, "; "); strings.Contains(statements, "change master") {
+				t.Errorf("expected the replica not to be detached, got: %s", statements)
+			}
+		})
+	}
 }

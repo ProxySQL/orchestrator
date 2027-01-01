@@ -1104,6 +1104,56 @@ Cleanup:
 	return instance, err
 }
 
+// checkAppliedAllReceived returns an error if a replica did not apply all it received, or if that is unknown
+func checkAppliedAllReceived(instance *Instance) error {
+	if instance.SQLThreadUpToDate() {
+		return nil
+	}
+	if instance.IsMariaDB() && instance.UsingMariaDBGTID {
+		// The coordinates never match if the master died while it sent a transaction
+		return checkMariaDBAppliedAllReceived(instance, &instance.Key)
+	}
+	return fmt.Errorf("read: %+v, exec: %+v", instance.ReadBinlogCoordinates, instance.ExecBinlogCoordinates)
+}
+
+// DetachLostReplicaMasterHost is DetachReplicaMasterHost for a replica that a recovery could not move. It returns an error,
+// and does not detach it, if the replica did not apply all it received. To detach it, both threads are stopped and its master
+// is changed. MySQL and MariaDB both delete the relay log then, and that can hold the last copy of a transaction.
+func DetachLostReplicaMasterHost(instanceKey *InstanceKey) (*Instance, error) {
+	instance, err := ReadTopologyInstance(instanceKey)
+	if err != nil {
+		return instance, err
+	}
+	if err := checkAppliedAllReceived(instance); err != nil {
+		return instance, log.Errorf("not detaching %+v, because that deletes its relay log, and it did not apply all of it yet. %+v", *instanceKey, err)
+	}
+	if !instance.IsReplica() || instance.IsBinlogServer() || instance.MasterKey.IsDetached() || instance.ReplicationIOThreadState.IsStopped() {
+		return DetachReplicaMasterHost(instanceKey)
+	}
+	// If the master is back, more can have arrived since. So check again when nothing more can arrive.
+	channelName := ""
+	if len(instance.ReplicationChannels) > 1 {
+		channelName = instance.ManagedChannelName
+	}
+	if _, err := ExecInstance(instanceKey, instance.QSP.StopReplicaIOThreadForChannel(channelName)); err != nil {
+		return instance, log.Errore(err)
+	}
+	instance, err = ReadTopologyInstance(instanceKey)
+	if err == nil {
+		err = checkAppliedAllReceived(instance)
+	}
+	if err != nil {
+		// Without a running SQL thread, starting the IO thread deletes the relay log of a MariaDB replica that uses GTID
+		if instance != nil && instance.ReplicationSQLThreadState.IsRunning() {
+			if _, startErr := ExecInstance(instanceKey, instance.QSP.StartReplicaIOThreadForChannel(channelName)); startErr != nil {
+				_ = log.Errore(startErr)
+			}
+		}
+		return instance, log.Errorf("not detaching %+v, because that deletes its relay log, and more arrived that it did not apply yet. %+v", *instanceKey, err)
+	}
+	return DetachReplicaMasterHost(instanceKey)
+}
+
 // DetachReplicaMasterHost detaches a replica from its master by corrupting the Master_Host (in such way that is reversible)
 func DetachReplicaMasterHost(instanceKey *InstanceKey) (*Instance, error) {
 	instance, err := ReadTopologyInstance(instanceKey)
@@ -1943,6 +1993,15 @@ func sortedReplicasDataCenterHint(replicas [](*Instance), stopReplicationMethod 
 	return replicas
 }
 
+func containsInstance(instances [](*Instance), instanceKey *InstanceKey) bool {
+	for _, instance := range instances {
+		if instance.Key.Equals(instanceKey) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetSortedReplicas reads list of replicas of a given master, and returns them sorted by exec coordinates
 // (most up-to-date replica first).
 func GetSortedReplicas(masterKey *InstanceKey, stopReplicationMethod StopReplicationMethod) (replicas [](*Instance), err error) {
@@ -2284,6 +2343,8 @@ func ensureReplicaRelayDrained(replica *Instance, timeout time.Duration) (*Insta
 // chooseDrainedCandidateReplica is chooseCandidateReplica for replicas that are about to be re-pointed. It skips a replica
 // that cannot apply the rest of its relay log. With a non-nil received set, it also skips one that did not execute all of
 // that set, and if every replica is skipped, it returns none: moving the others would delete the last copy.
+// A replica that was skipped because of its relay log is among aheadReplicas if another one is chosen: moving it would
+// delete the relay log.
 func chooseDrainedCandidateReplica(
 	replicas [](*Instance),
 	drain func(*Instance) (*Instance, error),
@@ -2291,6 +2352,7 @@ func chooseDrainedCandidateReplica(
 ) (candidateReplica *Instance, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas [](*Instance), err error) {
 	skipped := []string{}
 	incompleteReplicas := [](*Instance){}
+	undrainedReplicas := [](*Instance){}
 	remaining := replicas
 	for len(remaining) > 0 {
 		var chooseErr error
@@ -2305,7 +2367,7 @@ func chooseDrainedCandidateReplica(
 		// replica can delete its relay log, so it has to be drained too.
 		drainAnyway := candidateReplica.IsMariaDB() && candidateReplica.UsingMariaDBGTID
 		if chooseErr != nil && received == nil && !drainAnyway {
-			return candidateReplica, aheadReplicas, nil, nil, nil, chooseErr
+			return candidateReplica, append(aheadReplicas, undrainedReplicas...), nil, nil, nil, chooseErr
 		}
 		remaining = RemoveInstance(remaining, &candidateReplica.Key)
 		// Skip candidates that cannot apply remaining relay logs (e.g. SQL error 1062).
@@ -2313,6 +2375,8 @@ func chooseDrainedCandidateReplica(
 		if drainErr != nil {
 			_ = log.Errorf("GetCandidateReplica: skipping %+v; cannot drain relay logs: %+v", candidateReplica.Key, drainErr)
 			skipped = append(skipped, fmt.Sprintf("%+v: cannot drain relay logs: %+v", candidateReplica.Key, drainErr))
+			candidateReplica.LeftBehind = true
+			undrainedReplicas = append(undrainedReplicas, candidateReplica)
 			continue
 		}
 		if received != nil {
@@ -2324,12 +2388,12 @@ func chooseDrainedCandidateReplica(
 			}
 		}
 		if chooseErr != nil {
-			return drained, append(remaining, incompleteReplicas...), nil, nil, nil, chooseErr
+			return drained, append(append(remaining, incompleteReplicas...), undrainedReplicas...), nil, nil, nil, chooseErr
 		}
 		candidateReplica = drained
 		// Recompute sibling buckets against the drained candidate coordinates. A replica that was skipped for lacking
 		// transactions can fetch them from this candidate.
-		aheadReplicas = nil
+		aheadReplicas = undrainedReplicas
 		for _, replica := range append(remaining, incompleteReplicas...) {
 			if canReplicate, canErr := replica.CanReplicateFromEx(candidateReplica, "GetCandidateReplica()"); !canReplicate {
 				cannotReplicateReplicas = append(cannotReplicateReplicas, replica)
@@ -2376,7 +2440,16 @@ func getCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool, requir
 	if forRematchPurposes {
 		stopReplicationMethod = StopReplicationNice
 	}
+	knownReplicas := replicas
 	replicas = sortedReplicasDataCenterHint(replicas, stopReplicationMethod, dataCenterHint)
+	// These answered at the last check, but not now. They cannot be moved, so they are lost if another one is chosen.
+	unreachableReplicas := [](*Instance){}
+	for _, replica := range knownReplicas {
+		if replica.IsLastCheckValid && !containsInstance(replicas, &replica.Key) {
+			replica.LeftBehind = true
+			unreachableReplicas = append(unreachableReplicas, replica)
+		}
+	}
 	if len(replicas) == 0 {
 		return candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, fmt.Errorf("No replicas found for %+v", *masterKey)
 	}
@@ -2400,6 +2473,9 @@ func getCandidateReplica(masterKey *InstanceKey, forRematchPurposes bool, requir
 		}
 		drain := func(replica *Instance) (*Instance, error) { return ensureReplicaRelayDrained(replica, drainTimeout) }
 		candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err = chooseDrainedCandidateReplica(replicas, drain, received)
+	}
+	if candidateReplica != nil {
+		aheadReplicas = append(aheadReplicas, unreachableReplicas...)
 	}
 	if err != nil || candidateReplica == nil {
 		return candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err
@@ -2665,13 +2741,16 @@ func RegroupReplicasGTIDWithValidation(
 	err error,
 ) {
 	var emptyReplicas [](*Instance)
-	var unmovedReplicas [](*Instance)
 	candidateReplica, aheadReplicas, equalReplicas, laterReplicas, cannotReplicateReplicas, err := getCandidateReplica(masterKey, true, requireAllReceived)
 	if err != nil {
 		if !returnReplicaEvenOnFailureToRegroup {
 			candidateReplica = nil
 		}
-		return emptyReplicas, emptyReplicas, emptyReplicas, candidateReplica, err
+		if candidateReplica != nil {
+			// The caller can promote it, but the others cannot be moved below it, and stay where they are
+			lostReplicas = aheadReplicas
+		}
+		return lostReplicas, emptyReplicas, emptyReplicas, candidateReplica, err
 	}
 
 	if onCandidateReplicaChosen != nil {
@@ -2692,7 +2771,20 @@ func RegroupReplicasGTIDWithValidation(
 		return emptyReplicas, emptyReplicas, emptyReplicas, nil, err
 	}
 
-	replicasToMove := append(equalReplicas, laterReplicas...)
+	replicasToMove := [](*Instance){}
+	for _, replica := range append(equalReplicas, laterReplicas...) {
+		// Moving a MariaDB replica deletes its relay log. A dead master cannot send that again, so the candidate must have it.
+		// Callers that start replication on the candidate expect the master to be alive.
+		if candidateReplica != nil && !startReplicationOnCandidate && replica.IsMariaDB() && replica.UsingMariaDBGTID && !replica.SQLThreadUpToDate() {
+			if missingErr := checkMariaDBExecutedReceived(replica, &candidateReplica.Key); missingErr != nil {
+				_ = log.Errorf("RegroupReplicasGTID: not moving %+v below %+v, because that deletes its relay log: %+v", replica.Key, candidateReplica.Key, missingErr)
+				replica.LeftBehind = true
+				aheadReplicas = append(aheadReplicas, replica)
+				continue
+			}
+		}
+		replicasToMove = append(replicasToMove, replica)
+	}
 	hasBestPromotionRule := true
 	if candidateReplica != nil {
 		for _, replica := range replicasToMove {
@@ -2701,17 +2793,19 @@ func RegroupReplicasGTIDWithValidation(
 			}
 		}
 	}
-	moveGTIDFunc := func() error {
+	moveGTIDFunc := func() (moved, unmoved [](*Instance), err error) {
 		log.Debugf("RegroupReplicasGTID: working on %d replicas", len(replicasToMove))
 
-		movedReplicas, unmovedReplicas, _, err = moveReplicasViaGTID(replicasToMove, candidateReplica, postponedFunctionsContainer)
-		unmovedReplicas = append(unmovedReplicas, aheadReplicas...)
-		return log.Errore(err)
+		moved, unmoved, _, err = moveReplicasViaGTID(replicasToMove, candidateReplica, postponedFunctionsContainer)
+		return moved, unmoved, log.Errore(err)
 	}
 	if postponedFunctionsContainer != nil && postponeAllMatchOperations != nil && postponeAllMatchOperations(candidateReplica, hasBestPromotionRule) {
-		postponedFunctionsContainer.AddPostponedFunction(moveGTIDFunc, fmt.Sprintf("regroup-replicas-gtid %+v", candidateReplica.Key))
+		// This runs in the background, so its results are not known when we return
+		postponedFunctionsContainer.AddPostponedFunction(func() error { _, _, err := moveGTIDFunc(); return err }, fmt.Sprintf("regroup-replicas-gtid %+v", candidateReplica.Key))
+		lostReplicas = aheadReplicas
 	} else {
-		err = moveGTIDFunc()
+		movedReplicas, lostReplicas, err = moveGTIDFunc()
+		lostReplicas = append(lostReplicas, aheadReplicas...)
 	}
 
 	if startReplicationOnCandidate {
@@ -2720,7 +2814,7 @@ func RegroupReplicasGTIDWithValidation(
 
 	log.Debugf("RegroupReplicasGTID: done")
 	AuditOperation("regroup-replicas-gtid", masterKey, fmt.Sprintf("regrouped replicas of %+v via GTID; promoted %+v", *masterKey, candidateReplica.Key))
-	return unmovedReplicas, movedReplicas, cannotReplicateReplicas, candidateReplica, err
+	return lostReplicas, movedReplicas, cannotReplicateReplicas, candidateReplica, err
 }
 
 // RegroupReplicasBinlogServers works on a binlog-servers topology. It picks the most up-to-date BLS and repoints all other

@@ -2,6 +2,7 @@
 # Issue #106: MariaDB / SQL-stopped relay drain and false DeadMaster avoidance.
 # Works on MariaDB and MySQL topologies (SQL_THREAD stop + unapplied relay + failover).
 # Issue #145: a replica must not be promoted without a transaction that another replica received (MySQL only).
+# A replica that a failover leaves behind must be reported, and keep its relay log.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 source tests/functional/lib.sh
@@ -456,7 +457,7 @@ if sys.argv[1] == 'all':
 for r in recoveries:
     if r['UID'] in os.environ['BEFORE'].split() or not r['AnalysisEntry']['Analysis'].startswith('DeadMaster') or not r.get('RecoveryEndTimestamp'):
         continue
-    print({'successful': r['IsSuccessful'], 'successor': (r.get('SuccessorKey') or {}).get('Hostname', ''), 'errors': ' '.join(r.get('AllErrors') or [])}[sys.argv[1]])
+    print({'successful': r['IsSuccessful'], 'successor': (r.get('SuccessorKey') or {}).get('Hostname', ''), 'lost': ' '.join(k['Hostname'] for k in r.get('LostReplicas') or []), 'errors': ' '.join(r.get('AllErrors') or [])}[sys.argv[1]])
     break
 " "$1" 2>/dev/null
 }
@@ -705,5 +706,143 @@ for r in json.load(sys.stdin).get('data') or []:
     echo "--- Cleanup: restart mysql1 (best-effort) ---"
     $COMPOSE start mysql1 >/dev/null 2>&1 || true
 fi
+
+# ----------------------------------------------------------------
+# Tests 6 and 7: both replicas received everything. mysql3 executed more of it, so orchestrator tries it first, but it does
+# not get to the end in time. mysql2 does, and is promoted.
+source_of() {
+    if [ "$IS_MARIADB" = "true" ]; then
+        $COMPOSE exec -T "$1" mysql -uroot -ptestpass --vertical -e "SHOW SLAVE STATUS" 2>/dev/null | awk -F': *' '/Master_Host:/{print $2; exit}' | tr -d '[:space:]'
+    else
+        run_sql "$1" "SELECT HOST FROM performance_schema.replication_connection_configuration WHERE CHANNEL_NAME=''"
+    fi
+}
+
+received_everything() {
+    if [ "$IS_MARIADB" = "true" ]; then
+        local committed
+        committed=$(run_sql mysql1 "SELECT @@global.gtid_binlog_pos")
+        [ -n "$committed" ] && [ "$($COMPOSE exec -T "$1" mysql -uroot -ptestpass --vertical -e "SHOW SLAVE STATUS" 2>/dev/null | awk -F': *' '/Gtid_IO_Pos:/{print $2; exit}' | tr -d '[:space:]')" = "$committed" ]
+    else
+        received_all_of_mysql1 "$1"
+    fi
+}
+
+# Does the replica's status say that it executed everything it received? With a parallel applier this can come a moment after
+# the rows do.
+position_is_up_to_date() {
+    local status sql=REPLICA
+    [ "$(run_sql "$1" "SELECT @@version LIKE '5.7%'")" = "1" ] && sql=SLAVE
+    [ "$IS_MARIADB" = "true" ] && sql=SLAVE
+    status=$($COMPOSE exec -T "$1" mysql -uroot -ptestpass --vertical -e "SHOW $sql STATUS" 2>/dev/null | tr -d '\r')
+    echo "$status" | awk -F': *' '
+        $1 ~ /^ *(Master|Source)_Log_File$/       { read_file = $2 }
+        $1 ~ /^ *Read_(Master|Source)_Log_Pos$/   { read_pos = $2 }
+        $1 ~ /^ *Relay_(Master|Source)_Log_File$/ { exec_file = $2 }
+        $1 ~ /^ *Exec_(Master|Source)_Log_Pos$/   { exec_pos = $2 }
+        END { exit !(read_file != "" && read_file == exec_file && read_pos == exec_pos) }'
+}
+
+row_count() { run_sql "$1" "SELECT COUNT(*) FROM orch_relay_test.$2"; }
+has_rows() { [ "$(row_count "$1" "$2")" = "$3" ]; }
+replicates_from() { [ "$(source_of "$1")" = "$2" ]; }
+
+# hold_up REPLICA TABLE SECONDS: a table lock keeps the applier from going on
+hold_up() {
+    $COMPOSE exec -T "$1" mysql -uroot -ptestpass -e "LOCK TABLES orch_relay_test.$2 WRITE; SELECT SLEEP($3);" >/dev/null 2>&1 &
+}
+
+# slow_updates REPLICA SECONDS: updates that take a second each on that replica, and no time elsewhere. MySQL needs these
+# instead of a table lock: STOP REPLICA waits for the lock, so orchestrator would wait too, until nobody is behind.
+slow_updates() {
+    local id i
+    id=$(run_sql "$1" "SELECT @@server_id")
+    for i in $(seq 1 "$2"); do
+        echo "UPDATE orch_relay_test.slow SET v=v+1+IF(@@server_id=$id, SLEEP(1), 0) WHERE id=1;"
+    done
+}
+
+# leave_mysql3_behind slow|broken
+leave_mysql3_behind() {
+    local r
+    prepare_next_failover
+    run_sql mysql1 "DROP TABLE IF EXISTS orch_relay_test.first_part, orch_relay_test.second_part;
+        CREATE TABLE orch_relay_test.first_part (id INT PRIMARY KEY); CREATE TABLE orch_relay_test.second_part (id INT PRIMARY KEY);"
+    for r in mysql2 mysql3; do
+        wait_until 45 has_rows "$r" second_part 0 || fail "$r never got the tables"
+        [ "$IS_MARIADB" = "true" ] || run_sql "$r" "SET GLOBAL super_read_only=0"
+    done
+
+    local first="" second=""
+    # orchestrator waits 10 seconds before it ranks the replicas. mysql2 must still be held up then, and be done before
+    # orchestrator gives up on it. mysql3 must be held up for longer than orchestrator waits for it (10 + 30 seconds).
+    if [ "$1" = "broken" ]; then
+        run_sql mysql3 "SET sql_log_bin=0; INSERT INTO orch_relay_test.second_part VALUES (1)"
+    fi
+    if [ "$IS_MARIADB" = "true" ]; then
+        hold_up mysql2 first_part 40
+        [ "$1" = "broken" ] || hold_up mysql3 second_part 100
+        sleep 2
+    else
+        first="SET SESSION binlog_format=STATEMENT; CREATE TABLE IF NOT EXISTS orch_relay_test.slow (id INT PRIMARY KEY, v INT); REPLACE INTO orch_relay_test.slow VALUES (1, 0); $(slow_updates mysql2 30)"
+        [ "$1" = "broken" ] || second="SET SESSION binlog_format=STATEMENT; $(slow_updates mysql3 80)"
+    fi
+    run_sql mysql1 "$first INSERT INTO orch_relay_test.first_part VALUES (1);"
+    # Otherwise MySQL's parallel applier can reach the conflict in second_part before it has executed the rest
+    wait_until 10 has_rows mysql3 first_part 1 || fail "mysql3 never applied first_part"
+    # MySQL's parallel applier updates the executed position only every replica_checkpoint_period. If the conflict stops it
+    # before that, the position stays behind. orchestrator then ranks mysql2 first, and never tries mysql3.
+    wait_until 10 position_is_up_to_date mysql3 && pass "mysql3's executed position includes first_part, so orchestrator ranks it above mysql2" ||
+        fail "mysql3's executed position never caught up with first_part"
+    run_sql mysql1 "$second INSERT INTO orch_relay_test.second_part VALUES (1); INSERT INTO orch_relay_test.second_part VALUES (2);"
+    if wait_until 15 received_everything mysql2 && wait_until 15 received_everything mysql3 && wait_until 10 has_rows mysql3 first_part 1; then
+        pass "Both replicas received everything, and mysql3 ($1) executed more of it"
+    else
+        fail "The replicas are not set up as intended"
+        summary
+    fi
+
+    $COMPOSE stop -t 2 mysql1
+    if ! wait_until 150 recovery_finished; then
+        fail "No finished recovery within 150s"
+        summary
+    fi
+    [ "$(recovery_field successor)" = "mysql2" ] && pass "mysql2 is promoted, because mysql3 did not catch up in time" ||
+        fail "successful=$(recovery_field successful) successor=$(recovery_field successor), expected mysql2" "$(recovery_field errors)"
+    has_rows mysql2 second_part 2 && pass "The new master has everything that was received" || fail "The new master lacks transactions"
+    [ "$(recovery_field lost)" = "mysql3" ] && pass "The recovery reports mysql3 as lost, so that somebody can move it" ||
+        fail "The recovery reports '$(recovery_field lost)' as lost, expected mysql3"
+    replicates_from mysql3 mysql1 && pass "mysql3 was not detached: that would delete its relay log" ||
+        fail "mysql3 replicates from '$(source_of mysql3)', expected mysql1"
+}
+
+$COMPOSE exec -T orchestrator sh -c "echo '{\"RecoveryPeriodBlockSeconds\": 600}' > /tmp/long-block.conf.json"
+curl -s --max-time 10 "$ORC_URL/api/reload-configuration?config=/tmp/long-block.conf.json" | grep -q '"Code":"OK"' ||
+    fail "Cannot raise RecoveryPeriodBlockSeconds"
+
+echo ""
+echo "--- Test 6: a replica that cannot apply its relay log is reported, and keeps the relay log ---"
+leave_mysql3_behind broken
+run_sql mysql3 "SET sql_log_bin=0; DELETE FROM orch_relay_test.second_part WHERE id=1"
+run_sql mysql3 "$START_SQL_THREAD"
+wait_until 30 has_rows mysql3 second_part 2 && pass "After the conflict is resolved, mysql3 applies the rest from its own relay log" ||
+    fail "mysql3 has $(row_count mysql3 second_part) of 2 rows: its relay log is lost"
+wait
+
+# This one is last, because it writes to mysql2 when that is the master. On MariaDB, a replica that has such a
+# transaction can no longer replicate from mysql1.
+echo ""
+echo "--- Test 7: a replica that is too slow is reported, and keeps applying what it received ---"
+leave_mysql3_behind slow
+wait_until 120 has_rows mysql3 second_part 2 && pass "mysql3 applied the rest from its own relay log, with mysql1 still down" ||
+    fail "mysql3 has $(row_count mysql3 second_part) of 2 rows: its relay log is lost"
+wait
+curl -s --max-time 60 "$ORC_URL/api/relocate/mysql3/3306/mysql2/3306" >/dev/null 2>&1
+run_sql mysql2 "INSERT INTO orch_relay_test.second_part VALUES (3)"
+wait_until 30 has_rows mysql3 second_part 3 && pass "An operator can now move mysql3 below the new master" ||
+    fail "mysql3 replicates from '$(source_of mysql3)' and does not get new rows from mysql2"
+
+curl -s --max-time 10 "$ORC_URL/api/reload-configuration" >/dev/null 2>&1 || true
+$COMPOSE start mysql1 >/dev/null 2>&1 || true
 
 summary

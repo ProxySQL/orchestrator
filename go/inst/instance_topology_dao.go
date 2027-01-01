@@ -317,6 +317,19 @@ func checkMariaDBAppliedAllReceived(instance *Instance, instanceKey *InstanceKey
 	return checkMariaDBApplied(instanceKey, received)
 }
 
+// checkMariaDBExecutedReceived returns an error if the server executorKey did not execute all that a MariaDB replica received,
+// or if that is unknown.
+func checkMariaDBExecutedReceived(instance *Instance, executorKey *InstanceKey) error {
+	received, err := readMariaDBReceived(instance, &instance.Key)
+	if err != nil {
+		return err
+	}
+	if err := checkMariaDBApplied(executorKey, received); err != nil {
+		return fmt.Errorf("%+v received up to %q: %+v", instance.Key, received, err)
+	}
+	return nil
+}
+
 // waitForMariaDBSQLThread waits until a MariaDB replica that uses GTID applied all it received. If the master is alive and
 // busy, there is always something left to apply. So it is enough if a running SQL thread applied all that was there at the
 // previous check. It does not wait for a replica that is delayed on purpose.

@@ -212,6 +212,44 @@ func TestChooseDrainedCandidateReplica(t *testing.T) {
 		test.S(t).ExpectNil(err)
 		test.S(t).ExpectEquals(candidate.Key, executedMost.Key)
 	})
+	t.Run("a replica that could not be drained is reported, if another one is chosen", func(t *testing.T) {
+		for _, withCheck := range []bool{true, false} {
+			// slow executed more, so it is tried first. When other has applied its relay log, slow could be moved below it.
+			slow, other := receivedScenario()
+			replicas := []*Instance{slow, other}
+			sortInstances(replicas)
+			var received gtidRanges
+			if withCheck {
+				var err error
+				received, err = receivedByReplicas(replicas, nil)
+				test.S(t).ExpectNil(err)
+			}
+			candidate, ahead, equal, later, cannot, err := chooseDrainedCandidateReplica(replicas, drainOf(slow), received)
+			test.S(t).ExpectNil(err)
+			test.S(t).ExpectEquals(candidate.Key, other.Key)
+			test.S(t).ExpectEquals(keysOf(ahead), keysOf([]*Instance{slow}))
+			test.S(t).ExpectEquals(len(equal)+len(later)+len(cannot), 0) // moving it would delete its relay log
+		}
+	})
+	t.Run("it is reported too if the chosen one cannot supply the others, without the check", func(t *testing.T) {
+		slow, other := receivedScenario()
+		other.LogBinEnabled = false
+		replicas := []*Instance{slow, other}
+		sortInstances(replicas)
+		candidate, ahead, _, _, _, err := chooseDrainedCandidateReplica(replicas, drainOf(slow), nil)
+		test.S(t).ExpectNotNil(err)
+		test.S(t).ExpectEquals(candidate.Key, other.Key)
+		test.S(t).ExpectEquals(keysOf(ahead), keysOf([]*Instance{slow}))
+	})
+	t.Run("it is reported too if the chosen one cannot supply the others", func(t *testing.T) {
+		slow, other := receivedScenario()
+		other.RetrievedGtidSet, other.ExecutedGtidSet = uuidA+":1-8", uuidA+":1-8"
+		slow.LogBinEnabled, other.LogBinEnabled = false, false
+		candidate, ahead, _, _, _, err := choose([]*Instance{slow, other}, slow)
+		test.S(t).ExpectNotNil(err)
+		test.S(t).ExpectEquals(candidate.Key, other.Key)
+		test.S(t).ExpectEquals(keysOf(ahead), keysOf([]*Instance{slow}))
+	})
 	t.Run("every replica is drained at most once, and is moved at most once", func(t *testing.T) {
 		executedMost, receivedMost := receivedScenario()
 		furthestBehind := *executedMost // so that the chosen replica is in the middle of the list

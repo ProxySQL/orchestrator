@@ -190,6 +190,9 @@ type Instance struct {
 
 	// ProviderType indicates the database engine: "mysql" (default) or "postgresql"
 	ProviderType string
+
+	// LeftBehind marks a lost replica that a recovery did not try to move, because it could not apply its relay log or did not answer
+	LeftBehind bool `json:"-"`
 }
 
 // NewInstance creates a new, empty instance
