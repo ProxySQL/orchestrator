@@ -177,6 +177,20 @@ function copy_resource_artifacts() {
   esac
 }
 
+# Pack a directory, with root as the owner of everything in it. Otherwise the
+# files belong to the user of the build machine, and unpacking the tarball in /
+# as root gives /, /etc and /usr to that user id.
+make_tarball() {
+  local source="$1"
+  local file="$2"
+  local owner=(--owner=0 --group=0 --numeric-owner)
+
+  if tar --version | grep -q bsdtar ; then # macOS
+    owner=(--uid 0 --gid 0 --uname root --gname root)
+  fi
+  tar -C "$source" "${owner[@]}" -czf "$file" ./
+}
+
 package_linux() {
   local arch build_path
   arch="$1"
@@ -218,7 +232,7 @@ package_linux() {
   local rpm_build_opts=(--rpm-rpmbuild-define "_build_id_links none")
 
   debug "Creating Linux Tar package"
-  [ $do_tar -eq 1 ] && tar -C $build_path/orchestrator -czf $release_base_path/orchestrator-"${RELEASE_VERSION}"-$target-$arch.tar.gz ./
+  [ $do_tar -eq 1 ] && make_tarball $build_path/orchestrator $release_base_path/orchestrator-"${RELEASE_VERSION}"-$target-$arch.tar.gz
 
   debug "Creating Distro full packages"
   [ $do_rpm -eq 1 ] && fpm -v "${RELEASE_VERSION}" --epoch 1 -f -s dir -n orchestrator -m shlomi-noach --description "MySQL replication topology management and HA" --url "https://github.com/openark/orchestrator" --vendor "GitHub" --license "Apache 2.0" -C $build_path/orchestrator --prefix=/ --config-files /usr/local/orchestrator/resources/public/css/custom.css --config-files /usr/local/orchestrator/resources/public/js/custom.js --depends 'jq >= 1.5' -t rpm "${rpm_build_opts[@]}" .
@@ -257,11 +271,11 @@ package_darwin() {
 
   cd $release_base_path
   debug "Creating Darwin full Package"
-  tar -C $build_path/orchestrator -czf $release_base_path/orchestrator-"${RELEASE_VERSION}"-$target-$arch.tar.gz ./
+  make_tarball $build_path/orchestrator $release_base_path/orchestrator-"${RELEASE_VERSION}"-$target-$arch.tar.gz
   debug "Creating Darwin cli Package"
-  tar -C $build_path/orchestrator-cli -czf $release_base_path/orchestrator-cli-"${RELEASE_VERSION}"-$target-$arch.tar.gz ./
+  make_tarball $build_path/orchestrator-cli $release_base_path/orchestrator-cli-"${RELEASE_VERSION}"-$target-$arch.tar.gz
   debug "Creating Darwin orchestrator-client Package"
-  tar -C $build_path/orchestrator-client -czf $release_base_path/orchestrator-client-"${RELEASE_VERSION}"-$target-$arch.tar.gz ./
+  make_tarball $build_path/orchestrator-client $release_base_path/orchestrator-client-"${RELEASE_VERSION}"-$target-$arch.tar.gz
 }
 
 package() {

@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/release*.yml'
       - 'script/release.py'
+      - 'build.sh'
       - 'script/sign-release.py'
       - 'tests/release/**'
   push:
@@ -12,6 +13,7 @@ on:
     paths:
       - '.github/workflows/release*.yml'
       - 'script/release.py'
+      - 'build.sh'
       - 'script/sign-release.py'
       - 'tests/release/**'
 
@@ -31,7 +33,7 @@ jobs:
     - name: Install signing and verification tools
       run: |
         sudo apt-get update
-        sudo apt-get install -y gnupg rpm
+        sudo apt-get install -y gnupg rpm libarchive-tools
         command -v gpg rpm rpmkeys rpmbuild rpmsign
     - name: Test inventory, release guards and real signing
       run: python3 -m unittest discover -s tests/release -v
