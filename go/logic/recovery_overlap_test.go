@@ -30,6 +30,7 @@ import (
 	"github.com/proxysql/orchestrator/go/db"
 	"github.com/proxysql/orchestrator/go/inst"
 	"github.com/proxysql/orchestrator/go/process"
+	"github.com/proxysql/orchestrator/go/util"
 )
 
 // Nothing listens on this port, so a recovery that gets as far as connecting fails at once.
@@ -95,6 +96,17 @@ func TestRunningRecoveryBlocksAnotherAfterTheBlockPeriod(t *testing.T) {
 	second, _ := AttemptRecoveryRegistration(&analysis, true, true)
 	if second != nil {
 		t.Fatal("a second recovery of the same cluster started while the first was still running")
+	}
+}
+
+func TestManualRecoveryDoesNotStartDuringAnother(t *testing.T) {
+	setupRecoveryTest(t)
+	registerTestRecovery(t)
+	analysis := recoveryTestAnalysis(inst.DeadMaster)
+	second, err := AttemptRecoveryRegistration(&analysis, false, false)
+	test.S(t).ExpectNil(err)
+	if second != nil {
+		t.Fatal("a manual recovery started while another one of the same instance was running")
 	}
 }
 
@@ -188,6 +200,50 @@ func TestCrashedNodeReleasesItsRecovery(t *testing.T) {
 	test.S(t).ExpectNil(err)
 	test.S(t).ExpectEquals(count, int64(1))
 	registerTestRecovery(t)
+}
+
+// The backend may be away for a moment, or the node may have lost the raft leadership, so that it
+// can't publish the end. The recovery isn't running anymore, and can't block for ever.
+func TestRecoveryWhoseEndCannotBeWrittenIsReleased(t *testing.T) {
+	for _, isRaft := range []bool{false, true} {
+		setupRecoveryTest(t)
+		recovery := registerTestRecovery(t)
+		_, err := db.ExecOrchestrator(`alter table topology_recovery rename to topology_recovery_away`)
+		test.S(t).ExpectNil(err)
+		endRecovery(recovery)
+		_, err = db.ExecOrchestrator(`alter table topology_recovery_away rename to topology_recovery`)
+		test.S(t).ExpectNil(err)
+		test.S(t).ExpectEquals(countRecoveries(t, "end_recovery is null"), 1)
+
+		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+		passBlockPeriod(t)
+		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
+	}
+}
+
+// A node that loses the raft leadership right now has stored the recovery, but can't publish it.
+func TestRecoveryThatCannotBePublishedIsReleased(t *testing.T) {
+	setupRecoveryTest(t)
+	recovery := NewTopologyRecovery(recoveryTestAnalysis(inst.DeadMaster))
+	recovery.ProcessingNodeHostname = process.ThisHostname
+	recovery.ProcessingNodeToken = util.ProcessToken.Hash
+	_, err := writeTopologyRecovery(recovery)
+	test.S(t).ExpectNil(err)
+
+	passBlockPeriod(t)
+	test.S(t).ExpectNil(clearActiveRecoveries(true))
+	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
+}
+
+// Without raft, nodes can share a backend. Another node's recovery is released when that node is gone.
+func TestRecoveryOfAnotherHealthyNodeBlocksWhileItRuns(t *testing.T) {
+	setupRecoveryTest(t)
+	applyRecoveryOfNode(t, "other-node", "other-token")
+	passBlockPeriod(t)
+	test.S(t).ExpectNil(clearActiveRecoveries(false))
+	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
 }
 
 // applyRecoveryOfNode stores a recovery the way a raft node does when the leader publishes it.

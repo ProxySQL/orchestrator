@@ -24,6 +24,7 @@ import (
 	goos "os"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -276,14 +277,21 @@ func resolveRecovery(topologyRecovery *TopologyRecovery, successorInstance *inst
 	return err
 }
 
-// endRecovery records the end of a recovery that returns without having called resolveRecovery.
-// A recovery without an end counts as running, and blocks its cluster until it is acknowledged.
-// Every function that registers a recovery must defer this.
+// runningRecoveries has the UIDs of the recoveries that this process is running.
+var runningRecoveries sync.Map
+
+// endRecovery notes that this process is done with a recovery, and records its end if it returns without
+// having called resolveRecovery. A recovery that is running blocks its cluster until it ends or is
+// acknowledged, so every function that registers a recovery must defer this.
 func endRecovery(topologyRecovery *TopologyRecovery) {
-	if topologyRecovery == nil || topologyRecovery.resolved {
+	if topologyRecovery == nil {
 		return
 	}
-	_ = log.Errore(resolveRecovery(topologyRecovery, nil))
+	// Even if the end can't be recorded, ClearActiveRecoveries now releases it after the block period.
+	defer runningRecoveries.Delete(topologyRecovery.UID)
+	if !topologyRecovery.resolved {
+		_ = log.Errore(resolveRecovery(topologyRecovery, nil))
+	}
 }
 
 // prepareCommand replaces agreed-upon placeholders with analysis data

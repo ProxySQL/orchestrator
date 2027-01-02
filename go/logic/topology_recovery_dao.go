@@ -246,11 +246,16 @@ func AttemptRecoveryRegistration(analysisEntry *inst.ReplicationAnalysis, failIf
 	if err != nil {
 		return nil, log.Errore(err)
 	}
+	if topologyRecovery == nil {
+		// This instance already has an active recovery
+		return nil, nil
+	}
 	if orcraft.IsRaftEnabled() {
 		if _, err := orcraft.PublishCommand("write-recovery", topologyRecovery); err != nil {
 			return nil, log.Errore(err)
 		}
 	}
+	runningRecoveries.Store(topologyRecovery.UID, true)
 	return topologyRecovery, nil
 }
 
@@ -261,12 +266,21 @@ func ClearActiveRecoveries() error {
 }
 
 func clearActiveRecoveries(isRaft bool) error {
-	whereClause := `end_recovery IS NOT NULL`
+	// A recovery may have ended without this being recorded: the backend was away, or this node was no
+	// longer the raft leader. So for its own recoveries, this process goes by what it is running.
 	args := sqlutils.Args(config.Config.RecoveryPeriodBlockSeconds)
-	if isRaft {
-		// This node can't tell whether a recovery of another node is still running, or whether that
-		// node died before it recorded the end. So those are only blocked for the block period.
-		whereClause = `(end_recovery IS NOT NULL OR processcing_node_token != ?)`
+	notRunningHere := `uid NOT IN ('-'`
+	runningRecoveries.Range(func(uid, _ interface{}) bool {
+		notRunningHere += `, ?`
+		args = append(args, uid)
+		return true
+	})
+	notRunningHere += `)`
+	if !isRaft {
+		// Nodes that share a backend release each other's recoveries in AcknowledgeCrashedRecoveries.
+		// With raft, this node can't tell whether another one is still running its recovery, or died
+		// before it recorded the end. So those only block for the block period.
+		notRunningHere += ` AND processcing_node_token = ?`
 		args = append(args, util.ProcessToken.Hash)
 	}
 	_, err := db.ExecOrchestrator(fmt.Sprintf(`
@@ -276,8 +290,8 @@ func clearActiveRecoveries(isRaft bool) error {
 			where
 				in_active_period = 1
 				AND start_active_period < NOW() - INTERVAL ? SECOND
-				AND %s
-			`, whereClause),
+				AND (end_recovery IS NOT NULL OR (%s))
+			`, notRunningHere),
 		args...,
 	)
 	return log.Errore(err)
