@@ -178,7 +178,9 @@ func writeTopologyRecovery(topologyRecovery *TopologyRecovery) (*TopologyRecover
 		sqlutils.NilIfZero(topologyRecovery.Id),
 		topologyRecovery.UID,
 		analysisEntry.AnalyzedInstanceKey.Hostname, analysisEntry.AnalyzedInstanceKey.Port,
-		process.ThisHostname, util.ProcessToken.Hash,
+		// With raft every node stores the recovery, so this may not be the node that runs it.
+		// It is empty if that node has an older version.
+		topologyRecovery.ProcessingNodeHostname, topologyRecovery.ProcessingNodeToken,
 		string(analysisEntry.Analysis),
 		analysisEntry.ClusterDetails.ClusterName,
 		analysisEntry.ClusterDetails.ClusterAlias,
@@ -201,6 +203,18 @@ func writeTopologyRecovery(topologyRecovery *TopologyRecovery) (*TopologyRecover
 	}
 	topologyRecovery.Id = lastInsertId
 	return topologyRecovery, nil
+}
+
+// writeRunningRecovery stores a recovery that this process is about to run, and notes that it runs.
+// It returns nil if the instance already has an active recovery.
+func writeRunningRecovery(topologyRecovery *TopologyRecovery) (*TopologyRecovery, error) {
+	runningRecoveriesMutex.Lock()
+	defer runningRecoveriesMutex.Unlock()
+	topologyRecovery, err := writeTopologyRecovery(topologyRecovery)
+	if topologyRecovery != nil {
+		runningRecoveries.Store(topologyRecovery.UID, true)
+	}
+	return topologyRecovery, err
 }
 
 // AttemptRecoveryRegistration tries to add a recovery entry; if this fails that means recovery is already in place.
@@ -237,13 +251,20 @@ func AttemptRecoveryRegistration(analysisEntry *inst.ReplicationAnalysis, failIf
 	}
 
 	topologyRecovery := NewTopologyRecovery(*analysisEntry)
+	topologyRecovery.ProcessingNodeHostname = process.ThisHostname
+	topologyRecovery.ProcessingNodeToken = util.ProcessToken.Hash
 
-	topologyRecovery, err := writeTopologyRecovery(topologyRecovery)
+	topologyRecovery, err := writeRunningRecovery(topologyRecovery)
 	if err != nil {
 		return nil, log.Errore(err)
 	}
+	if topologyRecovery == nil {
+		// This instance already has an active recovery
+		return nil, nil
+	}
 	if orcraft.IsRaftEnabled() {
 		if _, err := orcraft.PublishCommand("write-recovery", topologyRecovery); err != nil {
+			runningRecoveries.Delete(topologyRecovery.UID)
 			return nil, log.Errore(err)
 		}
 	}
@@ -251,17 +272,42 @@ func AttemptRecoveryRegistration(analysisEntry *inst.ReplicationAnalysis, failIf
 }
 
 // ClearActiveRecoveries clears the "in_active_period" flag for old-enough recoveries, thereby allowing for
-// further recoveries on cleared instances.
+// further recoveries on cleared instances. It does not clear a recovery that is still running.
 func ClearActiveRecoveries() error {
-	_, err := db.ExecOrchestrator(`
+	runningRecoveriesMutex.Lock()
+	defer runningRecoveriesMutex.Unlock()
+	// For its own recoveries, this process goes by what it is running. The end may not have been recorded:
+	// the backend was away, or this node was no longer the raft leader. And it is recorded before the
+	// promoted server is made writable.
+	args := sqlutils.Args(config.Config.RecoveryPeriodBlockSeconds)
+	notRunningHere := `uid NOT IN ('-'`
+	runningRecoveries.Range(func(uid, _ interface{}) bool {
+		notRunningHere += `, ?`
+		args = append(args, uid)
+		return true
+	})
+	notRunningHere += `)`
+	args = append(args, util.ProcessToken.Hash)
+	// Nodes that share a backend each release their own recoveries. Another node's recovery may still be
+	// running, even if its end is recorded, for as long as that node is there.
+	// With raft, node_health only lists this node, which can't tell whether another one is still running
+	// its recovery, or died. So those only block for the block period.
+	_, err := db.ExecOrchestrator(fmt.Sprintf(`
 			update topology_recovery set
 				in_active_period = 0,
 				end_active_period_unixtime = UNIX_TIMESTAMP()
 			where
 				in_active_period = 1
 				AND start_active_period < NOW() - INTERVAL ? SECOND
-			`,
-		config.Config.RecoveryPeriodBlockSeconds,
+				AND %s
+				AND (
+					processcing_node_token = ?
+					OR concat(processing_node_hostname, ':', processcing_node_token) NOT IN (
+						select concat(hostname, ':', token) from node_health
+					)
+				)
+			`, notRunningHere),
+		args...,
 	)
 	return log.Errore(err)
 }
@@ -466,6 +512,10 @@ func AcknowledgeInstanceCompletedRecoveries(instanceKey *inst.InstanceKey, owner
 
 // AcknowledgeCrashedRecoveries marks recoveries whose processing nodes has crashed as acknowledged.
 func AcknowledgeCrashedRecoveries() (countAcknowledgedEntries int64, err error) {
+	return acknowledgeCrashedRecoveries(orcraft.IsRaftEnabled())
+}
+
+func acknowledgeCrashedRecoveries(isRaft bool) (countAcknowledgedEntries int64, err error) {
 	whereClause := `
 			in_active_period = 1
 			and end_recovery is null
@@ -473,7 +523,13 @@ func AcknowledgeCrashedRecoveries() (countAcknowledgedEntries int64, err error) 
 				select concat(hostname, ':', token) from node_health
 			)
 		`
-	return acknowledgeRecoveries("orchestrator", "detected crashed recovery", true, whereClause, sqlutils.Args())
+	args := sqlutils.Args()
+	if isRaft {
+		// With raft, node_health only lists this node. That says nothing about the others.
+		whereClause += ` and processing_node_hostname = ?`
+		args = append(args, process.ThisHostname)
+	}
+	return acknowledgeRecoveries("orchestrator", "detected crashed recovery", true, whereClause, args)
 }
 
 // ResolveRecovery is called on completion of a recovery process and updates the recovery status.

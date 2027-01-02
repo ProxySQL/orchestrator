@@ -133,6 +133,8 @@ func standardHttp(continuousDiscovery bool) {
 
 		log.Info("Starting Discovery")
 		go logic.ContinuousDiscovery()
+	} else {
+		go logic.ReleaseOwnRecoveries()
 	}
 
 	log.Info("Registering endpoints")

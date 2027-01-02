@@ -229,6 +229,10 @@ The block period is indicated by `RecoveryPeriodBlockSeconds`. It only applies t
 
 Pending recoveries are unblocked either once `RecoveryPeriodBlockSeconds` has passed or such a recovery has been _acknowledged_.
 
+The block period counts from the start of a recovery. A recovery that takes longer keeps blocking the cluster until it ends, so that two recoveries never promote different servers. If the `orchestrator` node that runs it dies, the recovery is released once the node's absence is noticed. In the unlikely event that a recovery hangs, acknowledge it to unblock the cluster. Only do so when you are sure that it is not running anymore.
+
+With `orchestrator/raft`, a new leader cannot tell whether the previous leader died or is still busy. It releases a recovery of the previous leader once `RecoveryPeriodBlockSeconds` has passed.
+
 Acknowledging a recovery is possible either via web API/interface (see audit/recovery page) or via command line interface (`orchestrator-client -c ack-cluster-recoveries -alias somealias`).
 
 Note that manual recovery (e.g. `orchestrator-client -c recover` or `orchestrator-client -c force-master-failover`) ignores the blocking period.

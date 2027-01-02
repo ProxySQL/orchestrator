@@ -24,6 +24,7 @@ import (
 	goos "os"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -117,6 +118,8 @@ type TopologyRecovery struct {
 	RelatedRecoveryId          int64
 	Type                       RecoveryType
 	RecoveryType               MasterRecoveryType
+
+	resolved bool // whether resolveRecovery has recorded the end of this recovery
 }
 
 func NewTopologyRecovery(replicationAnalysis inst.ReplicationAnalysis) *TopologyRecovery {
@@ -264,11 +267,47 @@ func resolveRecovery(topologyRecovery *TopologyRecovery, successorInstance *inst
 		// Assign the current Binlog Coordinates of Successor Instance
 		topologyRecovery.SuccessorBinlogCoordinates = &successorInstance.SelfBinlogCoordinates
 	}
+	var err error
 	if orcraft.IsRaftEnabled() {
-		_, err := orcraft.PublishCommand("resolve-recovery", topologyRecovery)
-		return err
+		_, err = orcraft.PublishCommand("resolve-recovery", topologyRecovery)
 	} else {
-		return writeResolveRecovery(topologyRecovery)
+		err = writeResolveRecovery(topologyRecovery)
+	}
+	topologyRecovery.resolved = (err == nil)
+	return err
+}
+
+// runningRecoveries has the UIDs of the recoveries that this process is running.
+var runningRecoveries sync.Map
+
+// runningRecoveriesMutex keeps ClearActiveRecoveries from seeing a recovery that is stored, but not yet noted
+// as running.
+var runningRecoveriesMutex sync.Mutex
+
+// releaseRunningRecovery notes that this process is done with a recovery, once its postponed functions are:
+// those still move replicas.
+func releaseRunningRecovery(topologyRecovery *TopologyRecovery) {
+	if topologyRecovery.Len() == 0 {
+		runningRecoveries.Delete(topologyRecovery.UID)
+		return
+	}
+	go func() {
+		topologyRecovery.Wait()
+		runningRecoveries.Delete(topologyRecovery.UID)
+	}()
+}
+
+// endRecovery notes that this process is done with a recovery, and records its end if it returns without
+// having called resolveRecovery. A recovery that is running blocks its cluster until it ends or is
+// acknowledged, so every function that registers a recovery must defer this.
+func endRecovery(topologyRecovery *TopologyRecovery) {
+	if topologyRecovery == nil {
+		return
+	}
+	// Even if the end can't be recorded, ClearActiveRecoveries now releases it after the block period.
+	defer releaseRunningRecovery(topologyRecovery)
+	if !topologyRecovery.resolved {
+		_ = log.Errore(resolveRecovery(topologyRecovery, nil))
 	}
 }
 
@@ -452,6 +491,10 @@ var persistResolvedRecoveryFn = persistResolvedRecovery
 // recovery unsuccessful, persists that state, and returns the hook error.
 // Async hooks (commands ending with &) never fail the recovery.
 func runPostSuccessFailoverProcesses(processes []string, description string, topologyRecovery *TopologyRecovery) error {
+	// Only postponed functions still change servers. Don't let a hook that hangs block the cluster for ever.
+	if topologyRecovery != nil {
+		releaseRunningRecovery(topologyRecovery)
+	}
 	failOnError := failOnPostFailoverHookError()
 	err := executeProcesses(processes, description, topologyRecovery, failOnError)
 	if err == nil {
@@ -946,6 +989,7 @@ func checkAndRecoverDeadMaster(analysisEntry inst.ReplicationAnalysis, candidate
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverDeadMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	// That's it! We must do recovery!
 	AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("will handle DeadMaster event on %+v", analysisEntry.ClusterDetails.ClusterName))
@@ -1375,6 +1419,7 @@ func checkAndRecoverDeadIntermediateMaster(analysisEntry inst.ReplicationAnalysi
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("- RecoverDeadIntermediateMaster: found an active or recent recovery on %+v. Will not issue another RecoverDeadIntermediateMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	// That's it! We must do recovery!
 	recoverDeadIntermediateMasterCounter.Inc(1)
@@ -1534,6 +1579,7 @@ func checkAndRecoverDeadCoMaster(analysisEntry inst.ReplicationAnalysis, candida
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverDeadCoMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	// That's it! We must do recovery!
 	recoverDeadCoMasterCounter.Inc(1)
@@ -1582,6 +1628,7 @@ func checkAndRecoverNonWriteableMaster(analysisEntry inst.ReplicationAnalysis, c
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another checkAndRecoverNonWriteableMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	_ = inst.AuditOperation("recover-non-writeable-master", &analysisEntry.AnalyzedInstanceKey, "problem found; will recover")
 	if !skipProcesses {
@@ -1604,6 +1651,7 @@ func checkAndRecoverLockedSemiSyncMaster(analysisEntry inst.ReplicationAnalysis,
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverLockedSemiSyncMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 	if config.Config.EnforceExactSemiSyncReplicas {
 		return recoverSemiSyncReplicas(topologyRecovery, analysisEntry, true)
 	}
@@ -1621,6 +1669,7 @@ func checkAndRecoverMasterWithTooManySemiSyncReplicas(analysisEntry inst.Replica
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverMasterWithTooManySemiSyncReplicas.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 	return recoverSemiSyncReplicas(topologyRecovery, analysisEntry, true)
 }
 
@@ -1690,6 +1739,7 @@ func checkAndRecoverDeadGroupMemberWithReplicas(analysisEntry inst.ReplicationAn
 	if err != nil {
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 	// Proceed with recovery
 	recoverDeadReplicationGroupMemberCounter.Inc(1)
 

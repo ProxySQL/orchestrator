@@ -564,6 +564,14 @@ func injectSeeds(seedOnce *sync.Once) {
 	})
 }
 
+// ReleaseOwnRecoveries is for a node that runs without discovery, and so without ContinuousDiscovery. It can
+// still run a manual recovery, and the nodes that share its backend leave that alone.
+func ReleaseOwnRecoveries() {
+	for range time.Tick(config.RecoveryPollSeconds * time.Second) {
+		_ = ClearActiveRecoveries()
+	}
+}
+
 // ContinuousDiscovery starts an asynchronuous infinite discovery process where instances are
 // periodically investigated and their status captured, and long since unseen instances are
 // purged and forgotten.
@@ -718,9 +726,12 @@ func ContinuousDiscovery() {
 			}
 		case <-recoveryTick:
 			go func() {
+				if IsLeaderOrActive() || !orcraft.IsRaftEnabled() {
+					// Nodes that share a backend each release their own recoveries, elected or not
+					go func() { _ = ClearActiveRecoveries() }()
+				}
 				if IsLeaderOrActive() {
 					go ClearActiveFailureDetections()
-					go ClearActiveRecoveries()
 					go ExpireBlockedRecoveries()
 					go AcknowledgeCrashedRecoveries()
 					go func() { _ = inst.ExpireInstanceAnalysisChangelog() }()

@@ -37,6 +37,7 @@ func checkAndRecoverDeadPrimary(analysisEntry inst.ReplicationAnalysis, candidat
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverDeadPrimary.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("will handle DeadPrimary event on %+v", analysisEntry.ClusterDetails.ClusterName))
 
@@ -186,6 +187,7 @@ func PostgreSQLGracefulPrimarySwitchover(clusterName string, designatedKey *inst
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another graceful switchover.", clusterName))
 		return nil, fmt.Errorf("PostgreSQLGracefulPrimarySwitchover: active or recent recovery exists for %+v, aborting", clusterName)
 	}
+	defer endRecovery(topologyRecovery)
 	topologyRecovery.SuccessorKey = &designatedStandby.Key
 
 	// --- Execute PreGracefulTakeoverProcesses ---
