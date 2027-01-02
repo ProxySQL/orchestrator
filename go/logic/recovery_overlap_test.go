@@ -206,22 +206,20 @@ func TestCrashedNodeReleasesItsRecovery(t *testing.T) {
 // The backend may be away for a moment, or the node may have lost the raft leadership, so that it
 // can't publish the end. The recovery isn't running anymore, and can't block for ever.
 func TestRecoveryWhoseEndCannotBeWrittenIsReleased(t *testing.T) {
-	for _, isRaft := range []bool{false, true} {
-		setupRecoveryTest(t)
-		recovery := registerTestRecovery(t)
-		_, err := db.ExecOrchestrator(`alter table topology_recovery rename to topology_recovery_away`)
-		test.S(t).ExpectNil(err)
-		endRecovery(recovery)
-		_, err = db.ExecOrchestrator(`alter table topology_recovery_away rename to topology_recovery`)
-		test.S(t).ExpectNil(err)
-		test.S(t).ExpectEquals(countRecoveries(t, "end_recovery is null"), 1)
+	setupRecoveryTest(t)
+	recovery := registerTestRecovery(t)
+	_, err := db.ExecOrchestrator(`alter table topology_recovery rename to topology_recovery_away`)
+	test.S(t).ExpectNil(err)
+	endRecovery(recovery)
+	_, err = db.ExecOrchestrator(`alter table topology_recovery_away rename to topology_recovery`)
+	test.S(t).ExpectNil(err)
+	test.S(t).ExpectEquals(countRecoveries(t, "end_recovery is null"), 1)
 
-		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
-		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
-		passBlockPeriod(t)
-		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
-		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
-	}
+	test.S(t).ExpectNil(ClearActiveRecoveries())
+	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+	passBlockPeriod(t)
+	test.S(t).ExpectNil(ClearActiveRecoveries())
+	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
 }
 
 // A node that loses the raft leadership right now has stored the recovery, but can't publish it.
@@ -234,35 +232,50 @@ func TestRecoveryThatCannotBePublishedIsReleased(t *testing.T) {
 	test.S(t).ExpectNil(err)
 
 	passBlockPeriod(t)
-	test.S(t).ExpectNil(clearActiveRecoveries(true))
+	test.S(t).ExpectNil(ClearActiveRecoveries())
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
 }
 
-// Without raft, nodes can share a backend. Another node's recovery is released when that node is gone.
-func TestRecoveryOfAnotherHealthyNodeBlocksWhileItRuns(t *testing.T) {
-	setupRecoveryTest(t)
-	applyRecoveryOfNode(t, "other-node", "other-token")
-	passBlockPeriod(t)
-	test.S(t).ExpectNil(clearActiveRecoveries(false))
-	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+// Without raft, nodes can share a backend. Only the node that runs a recovery knows when it is done:
+// the end is recorded before the promoted server is writable. Another one has to leave it alone.
+func TestSharedBackendRecoveryOfAnotherNode(t *testing.T) {
+	for _, hasEnd := range []bool{false, true} {
+		setupRecoveryTest(t)
+		_, err := db.ExecOrchestrator(`
+			insert into node_health (hostname, token, app_version, first_seen_active, extra_info, command, db_backend)
+			values ('other-node', 'other-token', '', NOW(), '', '', '')`)
+		test.S(t).ExpectNil(err)
+		applyRecoveryOfNode(t, "other-node", "other-token")
+		if hasEnd {
+			_, err = db.ExecOrchestrator(`update topology_recovery set end_recovery = NOW()`)
+			test.S(t).ExpectNil(err)
+		}
+		passBlockPeriod(t)
+		test.S(t).ExpectNil(ClearActiveRecoveries())
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+
+		// That node is gone, or was restarted
+		_, err = db.ExecOrchestrator(`delete from node_health where token = 'other-token'`)
+		test.S(t).ExpectNil(err)
+		test.S(t).ExpectNil(ClearActiveRecoveries())
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
+	}
 }
 
 // The end is recorded before the promoted server is made writable. Until that is done, another
 // recovery could still promote a different one.
 func TestRecoveryBlocksUntilItsWorkIsDone(t *testing.T) {
-	for _, isRaft := range []bool{false, true} {
-		setupRecoveryTest(t)
-		recovery := registerTestRecovery(t)
-		successor := &inst.Instance{Key: inst.InstanceKey{Hostname: "127.0.0.3", Port: 3306}}
-		test.S(t).ExpectNil(resolveRecovery(recovery, successor))
-		passBlockPeriod(t)
-		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
-		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+	setupRecoveryTest(t)
+	recovery := registerTestRecovery(t)
+	successor := &inst.Instance{Key: inst.InstanceKey{Hostname: "127.0.0.3", Port: 3306}}
+	test.S(t).ExpectNil(resolveRecovery(recovery, successor))
+	passBlockPeriod(t)
+	test.S(t).ExpectNil(ClearActiveRecoveries())
+	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
 
-		endRecovery(recovery)
-		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
-		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
-	}
+	endRecovery(recovery)
+	test.S(t).ExpectNil(ClearActiveRecoveries())
+	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
 }
 
 // All servers are changed by then. A hook that hangs must not block the cluster for ever.
@@ -303,7 +316,7 @@ func TestRaftRecoveryOfOlderVersionIsReleased(t *testing.T) {
 	setupRecoveryTest(t)
 	applyRecoveryOfNode(t, "", "")
 	passBlockPeriod(t)
-	test.S(t).ExpectNil(clearActiveRecoveries(true))
+	test.S(t).ExpectNil(ClearActiveRecoveries())
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
 }
 
@@ -316,11 +329,11 @@ func TestRaftRecoveryOfAnotherNodeBlocksForTheBlockPeriod(t *testing.T) {
 	count, err := acknowledgeCrashedRecoveries(true)
 	test.S(t).ExpectNil(err)
 	test.S(t).ExpectEquals(count, int64(0))
-	test.S(t).ExpectNil(clearActiveRecoveries(true))
+	test.S(t).ExpectNil(ClearActiveRecoveries())
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
 
 	passBlockPeriod(t)
-	test.S(t).ExpectNil(clearActiveRecoveries(true))
+	test.S(t).ExpectNil(ClearActiveRecoveries())
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
 }
 
@@ -328,7 +341,7 @@ func TestRaftRecoveryOfThisNodeBlocksWhileItRuns(t *testing.T) {
 	setupRecoveryTest(t)
 	registerTestRecovery(t)
 	passBlockPeriod(t)
-	test.S(t).ExpectNil(clearActiveRecoveries(true))
+	test.S(t).ExpectNil(ClearActiveRecoveries())
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
 }
 

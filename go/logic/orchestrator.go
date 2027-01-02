@@ -718,9 +718,12 @@ func ContinuousDiscovery() {
 			}
 		case <-recoveryTick:
 			go func() {
+				if IsLeaderOrActive() || !orcraft.IsRaftEnabled() {
+					// Nodes that share a backend each release their own recoveries, elected or not
+					go func() { _ = ClearActiveRecoveries() }()
+				}
 				if IsLeaderOrActive() {
 					go ClearActiveFailureDetections()
-					go ClearActiveRecoveries()
 					go ExpireBlockedRecoveries()
 					go AcknowledgeCrashedRecoveries()
 					go func() { _ = inst.ExpireInstanceAnalysisChangelog() }()

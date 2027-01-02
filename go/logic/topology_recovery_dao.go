@@ -262,10 +262,6 @@ func AttemptRecoveryRegistration(analysisEntry *inst.ReplicationAnalysis, failIf
 // ClearActiveRecoveries clears the "in_active_period" flag for old-enough recoveries, thereby allowing for
 // further recoveries on cleared instances. It does not clear a recovery that is still running.
 func ClearActiveRecoveries() error {
-	return clearActiveRecoveries(orcraft.IsRaftEnabled())
-}
-
-func clearActiveRecoveries(isRaft bool) error {
 	// For its own recoveries, this process goes by what it is running. The end may not have been recorded:
 	// the backend was away, or this node was no longer the raft leader. And it is recorded before the
 	// promoted server is made writable.
@@ -277,14 +273,11 @@ func clearActiveRecoveries(isRaft bool) error {
 		return true
 	})
 	notRunningHere += `)`
-	notRunningElsewhere := `1 = 1`
-	if !isRaft {
-		// Nodes that share a backend release each other's recoveries in AcknowledgeCrashedRecoveries.
-		// With raft, this node can't tell whether another one is still running its recovery, or died
-		// before it recorded the end. So those only block for the block period.
-		notRunningElsewhere = `(end_recovery IS NOT NULL OR processcing_node_token = ?)`
-		args = append(args, util.ProcessToken.Hash)
-	}
+	args = append(args, util.ProcessToken.Hash)
+	// Nodes that share a backend each release their own recoveries. Another node's recovery may still be
+	// running, even if its end is recorded, for as long as that node is there.
+	// With raft, node_health only lists this node, which can't tell whether another one is still running
+	// its recovery, or died. So those only block for the block period.
 	_, err := db.ExecOrchestrator(fmt.Sprintf(`
 			update topology_recovery set
 				in_active_period = 0,
@@ -293,8 +286,13 @@ func clearActiveRecoveries(isRaft bool) error {
 				in_active_period = 1
 				AND start_active_period < NOW() - INTERVAL ? SECOND
 				AND %s
-				AND %s
-			`, notRunningHere, notRunningElsewhere),
+				AND (
+					processcing_node_token = ?
+					OR concat(processing_node_hostname, ':', processcing_node_token) NOT IN (
+						select concat(hostname, ':', token) from node_health
+					)
+				)
+			`, notRunningHere),
 		args...,
 	)
 	return log.Errore(err)
