@@ -266,8 +266,9 @@ func ClearActiveRecoveries() error {
 }
 
 func clearActiveRecoveries(isRaft bool) error {
-	// A recovery may have ended without this being recorded: the backend was away, or this node was no
-	// longer the raft leader. So for its own recoveries, this process goes by what it is running.
+	// For its own recoveries, this process goes by what it is running. The end may not have been recorded:
+	// the backend was away, or this node was no longer the raft leader. And it is recorded before the
+	// promoted server is made writable.
 	args := sqlutils.Args(config.Config.RecoveryPeriodBlockSeconds)
 	notRunningHere := `uid NOT IN ('-'`
 	runningRecoveries.Range(func(uid, _ interface{}) bool {
@@ -276,11 +277,12 @@ func clearActiveRecoveries(isRaft bool) error {
 		return true
 	})
 	notRunningHere += `)`
+	notRunningElsewhere := `1 = 1`
 	if !isRaft {
 		// Nodes that share a backend release each other's recoveries in AcknowledgeCrashedRecoveries.
 		// With raft, this node can't tell whether another one is still running its recovery, or died
 		// before it recorded the end. So those only block for the block period.
-		notRunningHere += ` AND processcing_node_token = ?`
+		notRunningElsewhere = `(end_recovery IS NOT NULL OR processcing_node_token = ?)`
 		args = append(args, util.ProcessToken.Hash)
 	}
 	_, err := db.ExecOrchestrator(fmt.Sprintf(`
@@ -290,8 +292,9 @@ func clearActiveRecoveries(isRaft bool) error {
 			where
 				in_active_period = 1
 				AND start_active_period < NOW() - INTERVAL ? SECOND
-				AND (end_recovery IS NOT NULL OR (%s))
-			`, notRunningHere),
+				AND %s
+				AND %s
+			`, notRunningHere, notRunningElsewhere),
 		args...,
 	)
 	return log.Errore(err)

@@ -114,6 +114,7 @@ func TestFinishedRecoveryBlocksOnlyForTheBlockPeriod(t *testing.T) {
 	setupRecoveryTest(t)
 	recovery := registerTestRecovery(t)
 	test.S(t).ExpectNil(resolveRecovery(recovery, nil))
+	endRecovery(recovery)
 
 	test.S(t).ExpectNil(ClearActiveRecoveries())
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
@@ -244,6 +245,37 @@ func TestRecoveryOfAnotherHealthyNodeBlocksWhileItRuns(t *testing.T) {
 	passBlockPeriod(t)
 	test.S(t).ExpectNil(clearActiveRecoveries(false))
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+}
+
+// The end is recorded before the promoted server is made writable. Until that is done, another
+// recovery could still promote a different one.
+func TestRecoveryBlocksUntilItsWorkIsDone(t *testing.T) {
+	for _, isRaft := range []bool{false, true} {
+		setupRecoveryTest(t)
+		recovery := registerTestRecovery(t)
+		successor := &inst.Instance{Key: inst.InstanceKey{Hostname: "127.0.0.3", Port: 3306}}
+		test.S(t).ExpectNil(resolveRecovery(recovery, successor))
+		passBlockPeriod(t)
+		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+
+		endRecovery(recovery)
+		test.S(t).ExpectNil(clearActiveRecoveries(isRaft))
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
+	}
+}
+
+// All servers are changed by then. A hook that hangs must not block the cluster for ever.
+func TestRecoveryDoesNotBlockDuringPostFailoverHooks(t *testing.T) {
+	setupRecoveryTest(t)
+	recovery := registerTestRecovery(t)
+	test.S(t).ExpectNil(resolveRecovery(recovery, nil))
+	passBlockPeriod(t)
+
+	test.S(t).ExpectNil(runPostSuccessFailoverProcesses(nil, "PostMasterFailoverProcesses", recovery))
+
+	test.S(t).ExpectNil(ClearActiveRecoveries())
+	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
 }
 
 // applyRecoveryOfNode stores a recovery the way a raft node does when the leader publishes it.

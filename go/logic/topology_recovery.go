@@ -474,6 +474,10 @@ var persistResolvedRecoveryFn = persistResolvedRecovery
 // recovery unsuccessful, persists that state, and returns the hook error.
 // Async hooks (commands ending with &) never fail the recovery.
 func runPostSuccessFailoverProcesses(processes []string, description string, topologyRecovery *TopologyRecovery) error {
+	// The servers are changed by now. Don't let a hook that hangs block the cluster for ever.
+	if topologyRecovery != nil {
+		runningRecoveries.Delete(topologyRecovery.UID)
+	}
 	failOnError := failOnPostFailoverHookError()
 	err := executeProcesses(processes, description, topologyRecovery, failOnError)
 	if err == nil {
