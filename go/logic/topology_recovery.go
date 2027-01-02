@@ -117,6 +117,8 @@ type TopologyRecovery struct {
 	RelatedRecoveryId          int64
 	Type                       RecoveryType
 	RecoveryType               MasterRecoveryType
+
+	resolved bool // whether resolveRecovery has recorded the end of this recovery
 }
 
 func NewTopologyRecovery(replicationAnalysis inst.ReplicationAnalysis) *TopologyRecovery {
@@ -264,12 +266,24 @@ func resolveRecovery(topologyRecovery *TopologyRecovery, successorInstance *inst
 		// Assign the current Binlog Coordinates of Successor Instance
 		topologyRecovery.SuccessorBinlogCoordinates = &successorInstance.SelfBinlogCoordinates
 	}
+	var err error
 	if orcraft.IsRaftEnabled() {
-		_, err := orcraft.PublishCommand("resolve-recovery", topologyRecovery)
-		return err
+		_, err = orcraft.PublishCommand("resolve-recovery", topologyRecovery)
 	} else {
-		return writeResolveRecovery(topologyRecovery)
+		err = writeResolveRecovery(topologyRecovery)
 	}
+	topologyRecovery.resolved = (err == nil)
+	return err
+}
+
+// endRecovery records the end of a recovery that returns without having called resolveRecovery.
+// A recovery without an end counts as running, and blocks its cluster until it is acknowledged.
+// Every function that registers a recovery must defer this.
+func endRecovery(topologyRecovery *TopologyRecovery) {
+	if topologyRecovery == nil || topologyRecovery.resolved {
+		return
+	}
+	_ = log.Errore(resolveRecovery(topologyRecovery, nil))
 }
 
 // prepareCommand replaces agreed-upon placeholders with analysis data
@@ -946,6 +960,7 @@ func checkAndRecoverDeadMaster(analysisEntry inst.ReplicationAnalysis, candidate
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverDeadMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	// That's it! We must do recovery!
 	AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("will handle DeadMaster event on %+v", analysisEntry.ClusterDetails.ClusterName))
@@ -1375,6 +1390,7 @@ func checkAndRecoverDeadIntermediateMaster(analysisEntry inst.ReplicationAnalysi
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("- RecoverDeadIntermediateMaster: found an active or recent recovery on %+v. Will not issue another RecoverDeadIntermediateMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	// That's it! We must do recovery!
 	recoverDeadIntermediateMasterCounter.Inc(1)
@@ -1534,6 +1550,7 @@ func checkAndRecoverDeadCoMaster(analysisEntry inst.ReplicationAnalysis, candida
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverDeadCoMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	// That's it! We must do recovery!
 	recoverDeadCoMasterCounter.Inc(1)
@@ -1582,6 +1599,7 @@ func checkAndRecoverNonWriteableMaster(analysisEntry inst.ReplicationAnalysis, c
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another checkAndRecoverNonWriteableMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 
 	_ = inst.AuditOperation("recover-non-writeable-master", &analysisEntry.AnalyzedInstanceKey, "problem found; will recover")
 	if !skipProcesses {
@@ -1604,6 +1622,7 @@ func checkAndRecoverLockedSemiSyncMaster(analysisEntry inst.ReplicationAnalysis,
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverLockedSemiSyncMaster.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 	if config.Config.EnforceExactSemiSyncReplicas {
 		return recoverSemiSyncReplicas(topologyRecovery, analysisEntry, true)
 	}
@@ -1621,6 +1640,7 @@ func checkAndRecoverMasterWithTooManySemiSyncReplicas(analysisEntry inst.Replica
 		AuditTopologyRecovery(topologyRecovery, fmt.Sprintf("found an active or recent recovery on %+v. Will not issue another RecoverMasterWithTooManySemiSyncReplicas.", analysisEntry.AnalyzedInstanceKey))
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 	return recoverSemiSyncReplicas(topologyRecovery, analysisEntry, true)
 }
 
@@ -1690,6 +1710,7 @@ func checkAndRecoverDeadGroupMemberWithReplicas(analysisEntry inst.ReplicationAn
 	if err != nil {
 		return false, nil, err
 	}
+	defer endRecovery(topologyRecovery)
 	// Proceed with recovery
 	recoverDeadReplicationGroupMemberCounter.Inc(1)
 
