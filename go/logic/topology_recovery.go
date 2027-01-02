@@ -280,6 +280,23 @@ func resolveRecovery(topologyRecovery *TopologyRecovery, successorInstance *inst
 // runningRecoveries has the UIDs of the recoveries that this process is running.
 var runningRecoveries sync.Map
 
+// runningRecoveriesMutex keeps ClearActiveRecoveries from seeing a recovery that is stored, but not yet noted
+// as running.
+var runningRecoveriesMutex sync.Mutex
+
+// releaseRunningRecovery notes that this process is done with a recovery, once its postponed functions are:
+// those still move replicas.
+func releaseRunningRecovery(topologyRecovery *TopologyRecovery) {
+	if topologyRecovery.Len() == 0 {
+		runningRecoveries.Delete(topologyRecovery.UID)
+		return
+	}
+	go func() {
+		topologyRecovery.Wait()
+		runningRecoveries.Delete(topologyRecovery.UID)
+	}()
+}
+
 // endRecovery notes that this process is done with a recovery, and records its end if it returns without
 // having called resolveRecovery. A recovery that is running blocks its cluster until it ends or is
 // acknowledged, so every function that registers a recovery must defer this.
@@ -288,7 +305,7 @@ func endRecovery(topologyRecovery *TopologyRecovery) {
 		return
 	}
 	// Even if the end can't be recorded, ClearActiveRecoveries now releases it after the block period.
-	defer runningRecoveries.Delete(topologyRecovery.UID)
+	defer releaseRunningRecovery(topologyRecovery)
 	if !topologyRecovery.resolved {
 		_ = log.Errore(resolveRecovery(topologyRecovery, nil))
 	}
@@ -474,9 +491,9 @@ var persistResolvedRecoveryFn = persistResolvedRecovery
 // recovery unsuccessful, persists that state, and returns the hook error.
 // Async hooks (commands ending with &) never fail the recovery.
 func runPostSuccessFailoverProcesses(processes []string, description string, topologyRecovery *TopologyRecovery) error {
-	// The servers are changed by now. Don't let a hook that hangs block the cluster for ever.
+	// Only postponed functions still change servers. Don't let a hook that hangs block the cluster for ever.
 	if topologyRecovery != nil {
-		runningRecoveries.Delete(topologyRecovery.UID)
+		releaseRunningRecovery(topologyRecovery)
 	}
 	failOnError := failOnPostFailoverHookError()
 	err := executeProcesses(processes, description, topologyRecovery, failOnError)

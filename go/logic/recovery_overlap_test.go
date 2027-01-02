@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	test "github.com/proxysql/golib/tests"
 	"github.com/proxysql/orchestrator/go/config"
@@ -289,6 +290,37 @@ func TestRecoveryDoesNotBlockDuringPostFailoverHooks(t *testing.T) {
 
 	test.S(t).ExpectNil(ClearActiveRecoveries())
 	test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
+}
+
+// Postponed functions move the other replicas below the promoted server. Until that is done, another
+// recovery could still find replicas of the dead master, and promote one of them.
+func TestRecoveryBlocksUntilPostponedFunctionsAreDone(t *testing.T) {
+	for _, startHooks := range []bool{false, true} {
+		setupRecoveryTest(t)
+		recovery := registerTestRecovery(t)
+		finish := make(chan bool)
+		recovery.AddPostponedFunction(func() error {
+			<-finish
+			return nil
+		}, "move replicas")
+		if startHooks {
+			test.S(t).ExpectNil(resolveRecovery(recovery, nil))
+			test.S(t).ExpectNil(runPostSuccessFailoverProcesses(nil, "PostMasterFailoverProcesses", recovery))
+		} else {
+			endRecovery(recovery)
+		}
+		passBlockPeriod(t)
+		time.Sleep(50 * time.Millisecond)
+		test.S(t).ExpectNil(ClearActiveRecoveries())
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 1)
+
+		close(finish)
+		for i := 0; i < 100 && countRecoveries(t, "in_active_period = 1") > 0; i++ {
+			time.Sleep(10 * time.Millisecond)
+			test.S(t).ExpectNil(ClearActiveRecoveries())
+		}
+		test.S(t).ExpectEquals(countRecoveries(t, "in_active_period = 1"), 0)
+	}
 }
 
 // applyRecoveryOfNode stores a recovery the way a raft node does when the leader publishes it.

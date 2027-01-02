@@ -205,6 +205,18 @@ func writeTopologyRecovery(topologyRecovery *TopologyRecovery) (*TopologyRecover
 	return topologyRecovery, nil
 }
 
+// writeRunningRecovery stores a recovery that this process is about to run, and notes that it runs.
+// It returns nil if the instance already has an active recovery.
+func writeRunningRecovery(topologyRecovery *TopologyRecovery) (*TopologyRecovery, error) {
+	runningRecoveriesMutex.Lock()
+	defer runningRecoveriesMutex.Unlock()
+	topologyRecovery, err := writeTopologyRecovery(topologyRecovery)
+	if topologyRecovery != nil {
+		runningRecoveries.Store(topologyRecovery.UID, true)
+	}
+	return topologyRecovery, err
+}
+
 // AttemptRecoveryRegistration tries to add a recovery entry; if this fails that means recovery is already in place.
 func AttemptRecoveryRegistration(analysisEntry *inst.ReplicationAnalysis, failIfFailedInstanceInActiveRecovery bool, failIfClusterInActiveRecovery bool) (*TopologyRecovery, error) {
 	if failIfFailedInstanceInActiveRecovery {
@@ -242,7 +254,7 @@ func AttemptRecoveryRegistration(analysisEntry *inst.ReplicationAnalysis, failIf
 	topologyRecovery.ProcessingNodeHostname = process.ThisHostname
 	topologyRecovery.ProcessingNodeToken = util.ProcessToken.Hash
 
-	topologyRecovery, err := writeTopologyRecovery(topologyRecovery)
+	topologyRecovery, err := writeRunningRecovery(topologyRecovery)
 	if err != nil {
 		return nil, log.Errore(err)
 	}
@@ -252,16 +264,18 @@ func AttemptRecoveryRegistration(analysisEntry *inst.ReplicationAnalysis, failIf
 	}
 	if orcraft.IsRaftEnabled() {
 		if _, err := orcraft.PublishCommand("write-recovery", topologyRecovery); err != nil {
+			runningRecoveries.Delete(topologyRecovery.UID)
 			return nil, log.Errore(err)
 		}
 	}
-	runningRecoveries.Store(topologyRecovery.UID, true)
 	return topologyRecovery, nil
 }
 
 // ClearActiveRecoveries clears the "in_active_period" flag for old-enough recoveries, thereby allowing for
 // further recoveries on cleared instances. It does not clear a recovery that is still running.
 func ClearActiveRecoveries() error {
+	runningRecoveriesMutex.Lock()
+	defer runningRecoveriesMutex.Unlock()
 	// For its own recoveries, this process goes by what it is running. The end may not have been recorded:
 	// the backend was away, or this node was no longer the raft leader. And it is recorded before the
 	// promoted server is made writable.
